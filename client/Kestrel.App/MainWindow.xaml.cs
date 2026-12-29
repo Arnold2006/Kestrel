@@ -63,7 +63,6 @@ public partial class MainWindow : Window
     private DispatcherTimer? _heartbeatTimer;
     private readonly Random _rng = new();
     private readonly SemaphoreSlim _netLock = new(1, 1);
-    private bool _uiBusy;
     private TorRunner? _tor;
     private TorState _torState = TorState.Disconnected;
     private bool _closing;
@@ -672,7 +671,7 @@ public partial class MainWindow : Window
 
     private async void SendButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_uiBusy || _selected is null || _messenger is null) return;
+        if (_selected is null || _messenger is null) return;
         var text = InputBox.Text.Trim();
         if (text.Length == 0) return;
         if (text.Length > 8000)
@@ -680,33 +679,33 @@ public partial class MainWindow : Window
             StatusText.Text = "The message is too long.";
             return;
         }
-        _uiBusy = true;
-        UpdateComposerState();
         var contact = _selected;
+        var messenger = _messenger;
+        // Clear the box now so the user can type and send the next message.
+        // The lock is held only for one packet, so text goes out between media chunks.
+        InputBox.Text = "";
         await _netLock.WaitAsync();
         try
         {
-            await _messenger.SendTextAsync(contact, text);
-            InputBox.Text = "";
+            await messenger.SendTextAsync(contact, text);
             RefreshMessages();
             StatusText.Text = "Message sent.";
         }
         catch (Exception ex)
         {
+            if (InputBox.Text.Length == 0) InputBox.Text = text;
             StatusText.Text = "Message not sent: " + ex.Message;
         }
         finally
         {
             _netLock.Release();
-            _uiBusy = false;
-            UpdateComposerState();
-            if (InputBox.IsEnabled) InputBox.Focus();
         }
+        if (InputBox.IsEnabled) InputBox.Focus();
     }
 
     private async void MediaButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_uiBusy || _selected is null || _messenger is null || _mediaStore is null) return;
+        if (_selected is null || _messenger is null || _mediaStore is null) return;
         var dlg = new OpenFileDialog
         {
             Title = "Send image or video",
@@ -746,37 +745,42 @@ public partial class MainWindow : Window
             return;
         }
 
-        _uiBusy = true;
-        UpdateComposerState();
         var contact = _selected;
         var messenger = _messenger;
         var kind = info.Kind;
         var kindText = kind == "video" ? "Video" : "Image";
         var fileName = fileInfo.Name;
         var mime = info.Mime;
-        await _netLock.WaitAsync();
         try
         {
             var bytes = await File.ReadAllBytesAsync(path);
-            await Task.Run(() => messenger.SendMediaAsync(contact, bytes, kind, fileName, mime, "",
-                (done, total) => Dispatcher.InvokeAsync(() =>
+            // Seal the file and prepare the transfer off the UI thread.
+            var transfer = await Task.Run(() => messenger.PrepareMedia(contact, bytes, kind, fileName, mime, ""));
+            var total = transfer.TotalChunks;
+            while (transfer.SentChunks < total)
+            {
+                if (_store is null || _messenger is null) return;
+                // Take the send lock for one chunk only, then let other sends go.
+                await _netLock.WaitAsync();
+                try
                 {
-                    if (MainPanel.Visibility == Visibility.Visible)
-                        StatusText.Text = $"Sending {kindText.ToLowerInvariant()}… {done}/{total}";
-                })));
+                    if (_store is null || _messenger is null) return;
+                    await messenger.SendNextMediaChunkAsync(transfer);
+                }
+                finally
+                {
+                    _netLock.Release();
+                }
+                if (MainPanel.Visibility == Visibility.Visible)
+                    StatusText.Text = $"Sending {kindText.ToLowerInvariant()}… {transfer.SentChunks}/{total}";
+                await Task.Yield();
+            }
             RefreshMessages();
             StatusText.Text = kindText + " sent.";
         }
         catch (Exception ex)
         {
             StatusText.Text = kindText + " not sent: " + ex.Message;
-        }
-        finally
-        {
-            _netLock.Release();
-            _uiBusy = false;
-            UpdateComposerState();
-            if (InputBox.IsEnabled) InputBox.Focus();
         }
     }
 

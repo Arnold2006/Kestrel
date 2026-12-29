@@ -247,6 +247,37 @@ public class MediaMessengerTests
     }
 
     [Fact]
+    public async Task TextCanBeSentBetweenMediaChunks()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var image = MakeFile(1500 * 1024 + 7, "SECRET_IMAGE_DATA_MARKER");
+        var transfer = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        Assert.Equal(3, transfer.TotalChunks);
+
+        // One chunk, then a text message, then the rest of the image.
+        Assert.Null(await alice.Messenger.SendNextMediaChunkAsync(transfer));
+        Assert.Equal(1, transfer.SentChunks);
+        await alice.Messenger.SendTextAsync(bobInAlice, "Between the chunks");
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        var finished = await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        Assert.NotNull(finished);
+        Assert.Equal(3, transfer.SentChunks);
+
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Equal(2, got.Count);
+        Assert.Equal("Between the chunks", got[0].Message.Text);
+        Assert.Equal("image", got[1].Message.Kind);
+        Assert.Equal(image, bob.Media.Read(got[1].Message.MediaId));
+    }
+
+    [Fact]
     public void DeleteMediaRemovesTheSealedFile()
     {
         var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-test-" + Guid.NewGuid().ToString("N"));

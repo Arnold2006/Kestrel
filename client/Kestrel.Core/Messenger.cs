@@ -4,6 +4,23 @@ using Kestrel.Core.Storage;
 
 namespace Kestrel.Core;
 
+/// <summary>One prepared outgoing image or video transfer. Send its chunks with
+/// <see cref="Messenger.SendNextMediaChunkAsync"/>. The caller can do other work
+/// (for example send a text message) between chunks.</summary>
+public sealed class OutgoingMedia
+{
+    internal Contact Contact = null!;
+    internal string Kind = "";
+    internal string FileName = "";
+    internal string Mime = "";
+    internal string Caption = "";
+    internal byte[] Data = Array.Empty<byte>();
+    internal long Timestamp;
+    public string MediaId { get; internal set; } = "";
+    public int TotalChunks { get; internal set; }
+    public int SentChunks { get; internal set; }
+}
+
 /// <summary>
 /// Connects the local store to the relay: sends messages, fetches and
 /// decrypts packets, and sends heartbeats. The relay only sees packets.
@@ -66,12 +83,11 @@ public sealed class Messenger
     }
 
     /// <summary>
-    /// Send one image or video. The file is saved encrypted in the sender's
-    /// media folder first, then sent as ordered encrypted chunks. A finished
-    /// message holds only the media details in the vault.
+    /// Validate one image or video and save it encrypted in the sender's media
+    /// folder. Call this before the first chunk. It does no network work.
     /// </summary>
-    public async Task SendMediaAsync(Contact contact, byte[] data, string kind, string fileName, string mime,
-        string caption = "", Action<int, int>? progress = null, CancellationToken ct = default)
+    public OutgoingMedia PrepareMedia(Contact contact, byte[] data, string kind, string fileName, string mime,
+        string caption = "")
     {
         if (data is null || data.Length == 0) throw new ArgumentException("The file is empty.");
         if (data.Length > MediaLimits.MaxMediaBytes) throw new ArgumentException("The file is too large. Use a file up to 50 MB.");
@@ -84,46 +100,85 @@ public sealed class Messenger
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var mediaId = Bytes.BytesToHex(Bytes.Random(16));
         _media.Save(mediaId, data);
-
-        var total = (int)((data.LongLength + MediaLimits.ChunkBytes - 1) / MediaLimits.ChunkBytes);
-        for (int i = 0; i < total; i++)
+        return new OutgoingMedia
         {
-            var offset = i * MediaLimits.ChunkBytes;
-            var len = Math.Min(MediaLimits.ChunkBytes, data.Length - offset);
-            var chunk = new byte[len];
-            Buffer.BlockCopy(data, offset, chunk, 0, len);
-            var envelope = new ChatEnvelope
-            {
-                Type = "media_chunk",
-                Timestamp = now,
-                TransferId = mediaId,
-                Index = i,
-                Total = total,
-                Kind = kind,
-                FileName = name,
-                Mime = mime,
-                Size = data.LongLength,
-                Caption = caption,
-                Data = chunk,
-            };
-            await EncryptAndDepositAsync(contact, Protocol.EncodeEnvelope(envelope), ct).ConfigureAwait(false);
-            // Save the ratchet state after each chunk so a crash cannot reuse keys.
-            _save();
-            progress?.Invoke(i + 1, total);
-        }
-
-        contact.Messages.Add(new ChatMessage
-        {
-            FromMe = true,
+            Contact = contact,
             Kind = kind,
-            MediaId = mediaId,
             FileName = name,
             Mime = mime,
-            Size = data.LongLength,
-            Text = caption,
+            Caption = caption,
+            Data = data,
             Timestamp = now,
-        });
+            MediaId = mediaId,
+            TotalChunks = (int)((data.LongLength + MediaLimits.ChunkBytes - 1) / MediaLimits.ChunkBytes),
+        };
+    }
+
+    /// <summary>
+    /// Encrypt and deposit the next chunk of a prepared transfer. Returns the new
+    /// chat message when the last chunk is sent, otherwise null. Call it under
+    /// the same send lock as other Messenger sends, and release the lock between
+    /// chunks so other messages can go out during a large transfer.
+    /// </summary>
+    public async Task<ChatMessage?> SendNextMediaChunkAsync(OutgoingMedia transfer, CancellationToken ct = default)
+    {
+        if (transfer is null) throw new ArgumentNullException(nameof(transfer));
+        if (transfer.SentChunks >= transfer.TotalChunks) return null;
+        var index = transfer.SentChunks;
+        var offset = index * MediaLimits.ChunkBytes;
+        var len = Math.Min(MediaLimits.ChunkBytes, transfer.Data.Length - offset);
+        var chunk = new byte[len];
+        Buffer.BlockCopy(transfer.Data, offset, chunk, 0, len);
+        var envelope = new ChatEnvelope
+        {
+            Type = "media_chunk",
+            Timestamp = transfer.Timestamp,
+            TransferId = transfer.MediaId,
+            Index = index,
+            Total = transfer.TotalChunks,
+            Kind = transfer.Kind,
+            FileName = transfer.FileName,
+            Mime = transfer.Mime,
+            Size = transfer.Data.LongLength,
+            Caption = transfer.Caption,
+            Data = chunk,
+        };
+        await EncryptAndDepositAsync(transfer.Contact, Protocol.EncodeEnvelope(envelope), ct).ConfigureAwait(false);
+        transfer.SentChunks++;
+        // Save the ratchet state after each chunk so a crash cannot reuse keys.
         _save();
+        if (transfer.SentChunks < transfer.TotalChunks) return null;
+
+        var message = new ChatMessage
+        {
+            FromMe = true,
+            Kind = transfer.Kind,
+            MediaId = transfer.MediaId,
+            FileName = transfer.FileName,
+            Mime = transfer.Mime,
+            Size = transfer.Data.LongLength,
+            Text = transfer.Caption,
+            Timestamp = transfer.Timestamp,
+        };
+        transfer.Contact.Messages.Add(message);
+        _save();
+        return message;
+    }
+
+    /// <summary>
+    /// Send one image or video. The file is saved encrypted in the sender's
+    /// media folder first, then sent as ordered encrypted chunks. A finished
+    /// message holds only the media details in the vault.
+    /// </summary>
+    public async Task SendMediaAsync(Contact contact, byte[] data, string kind, string fileName, string mime,
+        string caption = "", Action<int, int>? progress = null, CancellationToken ct = default)
+    {
+        var transfer = PrepareMedia(contact, data, kind, fileName, mime, caption);
+        while (transfer.SentChunks < transfer.TotalChunks)
+        {
+            await SendNextMediaChunkAsync(transfer, ct).ConfigureAwait(false);
+            progress?.Invoke(transfer.SentChunks, transfer.TotalChunks);
+        }
     }
 
     private async Task EncryptAndDepositAsync(Contact contact, byte[] envelope, CancellationToken ct)
