@@ -41,13 +41,49 @@ public class DataDirTests
     }
 
     [Fact]
-    public void Installer_data_dir_is_used_when_no_pointer_exists()
+    public void Installer_folder_gives_each_user_a_private_subfolder()
     {
         var baseDir = TempDir();
         var installerDir = TempDir();
         try
         {
-            Assert.Equal(installerDir, AppSettings.LoadDataDir(baseDir, installerDir + "\\"));
+            var alice = AppSettings.LoadDataDir(baseDir, installerDir + "\\", "alice-11111111");
+            var bob = AppSettings.LoadDataDir(baseDir, installerDir + "\\", "bob-22222222");
+            Assert.Equal(Path.Combine(installerDir, "alice-11111111"), alice);
+            Assert.Equal(Path.Combine(installerDir, "bob-22222222"), bob);
+            Assert.NotEqual(alice, bob);
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+            Directory.Delete(installerDir, true);
+        }
+    }
+
+    [Fact]
+    public void Two_users_can_make_and_unlock_their_own_vaults_at_the_same_time()
+    {
+        var baseDir = TempDir();
+        var installerDir = TempDir();
+        try
+        {
+            var aliceDir = AppSettings.LoadDataDir(baseDir, installerDir, "alice-11111111");
+            var bobDir = AppSettings.LoadDataDir(baseDir, installerDir, "bob-22222222");
+            var aliceVault = new Vault(Path.Combine(aliceDir, "kestrel.vault"));
+            var bobVault = new Vault(Path.Combine(bobDir, "kestrel.vault"));
+            Directory.CreateDirectory(aliceDir);
+            Directory.CreateDirectory(bobDir);
+            aliceVault.Create("alice passphrase", Kestrel.Core.Crypto.Bytes.Random(32));
+            aliceVault.SaveStoreJson("{\"account\":\"alice\"}");
+            bobVault.Create("bob passphrase", Kestrel.Core.Crypto.Bytes.Random(32));
+            bobVault.SaveStoreJson("{\"account\":\"bob\"}");
+
+            var aliceAgain = new Vault(Path.Combine(aliceDir, "kestrel.vault"));
+            var bobAgain = new Vault(Path.Combine(bobDir, "kestrel.vault"));
+            aliceAgain.Unlock("alice passphrase");
+            bobAgain.Unlock("bob passphrase");
+            Assert.Equal("{\"account\":\"alice\"}", aliceAgain.ReadStoreJson());
+            Assert.Equal("{\"account\":\"bob\"}", bobAgain.ReadStoreJson());
         }
         finally
         {
@@ -64,12 +100,81 @@ public class DataDirTests
         try
         {
             AppSettings.SaveDataDir(baseDir, chosen);
-            Assert.Equal(chosen, AppSettings.LoadDataDir(baseDir, TempDir()));
+            Assert.Equal(chosen, AppSettings.LoadDataDir(baseDir, TempDir(), "alice-11111111"));
         }
         finally
         {
             Directory.Delete(baseDir, true);
             Directory.Delete(chosen, true);
+        }
+    }
+
+    [Fact]
+    public void Old_pointer_to_installer_base_folder_now_uses_private_subfolder()
+    {
+        var baseDir = TempDir();
+        var installerDir = TempDir();
+        try
+        {
+            AppSettings.SaveDataDir(baseDir, installerDir);
+            var dir = AppSettings.LoadDataDir(baseDir, installerDir, "alice-11111111");
+            Assert.Equal(Path.Combine(installerDir, "alice-11111111"), dir);
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+            Directory.Delete(installerDir, true);
+        }
+    }
+
+    [Fact]
+    public void Legacy_vault_in_installer_folder_moves_to_owner_subfolder()
+    {
+        var baseDir = TempDir();
+        var installerDir = TempDir();
+        try
+        {
+            var legacyVault = new Vault(Path.Combine(installerDir, "kestrel.vault"));
+            legacyVault.Create("old passphrase", Kestrel.Core.Crypto.Bytes.Random(32));
+            legacyVault.SaveStoreJson("{\"account\":\"old\"}");
+            File.WriteAllText(Path.Combine(installerDir, "settings.json"), "{\"RelayUrl\":\"example.onion\"}");
+
+            var userDir = AppSettings.LoadDataDir(baseDir, installerDir, "alice-11111111");
+            Assert.False(File.Exists(Path.Combine(installerDir, "kestrel.vault")));
+            var moved = new Vault(Path.Combine(userDir, "kestrel.vault"));
+            moved.Unlock("old passphrase");
+            Assert.Equal("{\"account\":\"old\"}", moved.ReadStoreJson());
+            Assert.True(File.Exists(Path.Combine(userDir, "settings.json")));
+
+            // A second user gets a clean folder and the old vault is not there.
+            var bobDir = AppSettings.LoadDataDir(baseDir, installerDir, "bob-22222222");
+            Assert.False(File.Exists(Path.Combine(bobDir, "kestrel.vault")));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+            Directory.Delete(installerDir, true);
+        }
+    }
+
+    [Fact]
+    public void Legacy_vault_of_another_windows_user_stays_where_it_is()
+    {
+        var baseDir = TempDir();
+        var installerDir = TempDir();
+        try
+        {
+            var legacyVault = Path.Combine(installerDir, "kestrel.vault");
+            File.WriteAllText(legacyVault, "{\"Version\":1,\"Salt\":\"AAAA\",\"DpapiKey\":\"AAAA\",\"Cipher\":\"\"}");
+            var userDir = AppSettings.LoadDataDir(baseDir, installerDir, "bob-22222222");
+            Assert.Equal(Path.Combine(installerDir, "bob-22222222"), userDir);
+            Assert.True(File.Exists(legacyVault));
+            Assert.False(File.Exists(Path.Combine(userDir, "kestrel.vault")));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+            Directory.Delete(installerDir, true);
         }
     }
 
@@ -98,5 +203,22 @@ public class DataDirTests
             Assert.Equal(baseDir, AppSettings.LoadDataDir(baseDir));
         }
         finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void User_folder_name_is_stable_and_unique_per_sid()
+    {
+        var a = AppSettings.UserFolderName("Ole", "S-1-5-21-1-1001");
+        var b = AppSettings.UserFolderName("Ole", "S-1-5-21-2-1001");
+        var c = AppSettings.UserFolderName("Ole", "S-1-5-21-1-1001");
+        Assert.Equal(a, c);
+        Assert.NotEqual(a, b);
+        Assert.StartsWith("Ole-", a);
+        Assert.Equal(12, a.Length);
+
+        var bad = AppSettings.UserFolderName("a/b:c*?", "S-1-5-21-1-1001");
+        Assert.StartsWith("a_b_c__-", bad);
+        Assert.DoesNotContain('/', bad);
+        Assert.DoesNotContain(':', bad);
     }
 }

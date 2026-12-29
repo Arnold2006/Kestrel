@@ -31,21 +31,24 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.3.0-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.4.0-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.3.0-x64.msi` and accept the Windows admin prompt.
+1. Run `Kestrel-0.4.0-x64.msi` as an administrator and accept the
+   Windows admin prompt. One install adds the app for all Windows users
+   on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
    The default is `C:\Program Files\Kestrel`.
-3. On the Data Folder page, choose where Kestrel keeps your encrypted
-   data. The default is `C:\KestrelData`. Click **Change** to pick
-   another folder. The installer writes this path to
-   `HKLM\Software\Kestrel` (`DataDir`) and creates the folder so your
-   Windows user can write in it.
-4. The installer adds a Start menu shortcut and a desktop shortcut.
+3. On the Data Folder page, choose the base folder where Kestrel keeps
+   encrypted data for all users. The default is `C:\KestrelData`. Click
+   **Change** to pick another folder. The installer writes this path to
+   `HKLM\Software\Kestrel` (`DataDir`), creates the folder and lets
+   signed-in Windows users write in it.
+4. The installer adds a Start menu shortcut and a desktop shortcut for
+   all users.
 5. Uninstall from Windows Settings > Apps. If you install a newer
    version over an old one, the old app files are removed first.
 
@@ -54,11 +57,33 @@ It never removes the files in your encrypted data folder, and it keeps
 the pointer file (`%LOCALAPPDATA%\Kestrel\datadir.txt`), so your
 account stays for the next install.
 
+## Multiple Windows users
+
+Several Windows users can use Kestrel on the same computer at the same
+time. Each user signs in to Windows and starts Kestrel from the Start
+menu or the desktop shortcut.
+
+- Each Windows user gets a private data folder inside the installer
+  base folder, for example `C:\KestrelData\Ole-1a2b3c4d`. The last 8
+  characters come from the Windows user ID (SID), so two users with the
+  same name get different folders.
+- Each user has a separate vault, settings, contacts and messages.
+- Each user has a separate Tor data folder
+  (`%LOCALAPPDATA%\Kestrel\tor`) and a free local Tor port, so the app
+  copies do not touch each other.
+- A vault can be opened only by the same Windows user and the same
+  passphrase. User A cannot open user B's vault.
+- A vault from version 0.3.0 that sits directly in the installer base
+  folder moves into its owner's private folder on the first start.
+  The move happens only when Windows shows that the vault belongs to
+  the user who starts the app.
+
 ## First run
 
 1. Write your name and a passphrase (8+ characters).
-   The folder for your encrypted data is the one you chose in the
-   installer (default `C:\KestrelData`). You can still click
+   The folder for your encrypted data is your private folder inside the
+   one you chose in the installer (default `C:\KestrelData`, for
+   example `C:\KestrelData\YourName-1a2b3c4d`). You can still click
    **Change…** to pick another folder here; the app then remembers
    that choice in `%LOCALAPPDATA%\Kestrel\datadir.txt`.
    The vault (`kestrel.vault`) and `settings.json` go in this folder.
@@ -81,8 +106,9 @@ The app needs an internet connection.
 - Account: one Ed25519 identity key pair. The public key (64 hex
   characters) is the user ID. A random 32-byte mailbox ID and read key
   are made for each account.
-- Local vault: one file, `kestrel.vault`, in the data folder picked in
-  the installer page (default `C:\KestrelData`) or later in the app.
+- Local vault: one file, `kestrel.vault`, in the private folder for the
+  current Windows user inside the base folder picked in the installer
+  page (default `C:\KestrelData`) or in a folder later picked in the app.
   The pointer file `%LOCALAPPDATA%\Kestrel\datadir.txt` remembers the
   folder picked in the app. Without either, the app uses
   `%LOCALAPPDATA%\Kestrel`.
@@ -118,7 +144,9 @@ The app needs an internet connection.
 - Heartbeat: jitter range, online status after heartbeat.
 - Tor log: reads the bootstrap percent from Tor log lines.
 - Data folder: missing or bad pointer file falls back to the default
-  folder; a picked folder round-trips.
+  folder; a picked folder round-trips; two Windows users get different
+  private folders and can open their vaults at the same time; an old
+  0.3.0 vault moves into its owner's folder only.
 
 Run `dotnet test` to check them on your computer.
 
