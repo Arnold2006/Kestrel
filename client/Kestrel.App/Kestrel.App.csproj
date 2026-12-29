@@ -8,11 +8,15 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>Kestrel</AssemblyName>
     <RootNamespace>Kestrel.App</RootNamespace>
-    <Version>0.7.0</Version>
-    <FileVersion>0.7.0.0</FileVersion>
-    <InformationalVersion>0.7.0</InformationalVersion>
-    <AssemblyVersion>0.7.0.0</AssemblyVersion>
+    <Version>0.8.0</Version>
+    <FileVersion>0.8.0.0</FileVersion>
+    <InformationalVersion>0.8.0</InformationalVersion>
+    <AssemblyVersion>0.8.0.0</AssemblyVersion>
     <Platforms>x64</Platforms>
+    <!-- Only bundle the x64 LibVLC codecs in this x64 installer. -->
+    <VlcWindowsX64Enabled>true</VlcWindowsX64Enabled>
+    <VlcWindowsX86Enabled>false</VlcWindowsX86Enabled>
+    <VlcWindowsArm64Enabled>false</VlcWindowsArm64Enabled>
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
@@ -20,7 +24,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="LibVLCSharp.WPF" Version="3.10.2" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
+    <PackageReference Include="SkiaSharp" Version="3.119.1" />
+    <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24" />
   </ItemGroup>
 
   <ItemGroup>

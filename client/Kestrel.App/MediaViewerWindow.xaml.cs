@@ -1,22 +1,36 @@
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Kestrel.Core.Storage;
+using LibVLCSharp.Shared;
 
 namespace Kestrel.App;
 
-/// <summary>Internal viewer for one image or video message. Reads the sealed media file into memory.</summary>
+/// <summary>
+/// Internal viewer for one image or video message. The sealed media file is
+/// read into memory. Images use the bundled SkiaSharp codecs. Video and audio
+/// use the bundled LibVLC player and codecs, fed from a MemoryStream. No
+/// temporary file is written.
+/// </summary>
 public partial class MediaViewerWindow : Window
 {
+    private static readonly object VideoInitLock = new();
+    private static bool _videoCoreReady;
+
     private readonly MediaStore _media;
     private readonly ChatMessage _message;
-    private LoopbackMediaServer? _server;
+    private LibVLC? _libVlc;
+    private MediaPlayer? _mediaPlayer;
+    private Media? _videoMedia;
+    private StreamMediaInput? _mediaInput;
+    private MemoryStream? _stream;
     private DispatcherTimer? _timer;
+    private long _lengthMs;
     private bool _playing;
+    private bool _ended;
+    private bool _closing;
     private bool _settingSlider;
     private bool _dragging;
 
@@ -28,6 +42,19 @@ public partial class MediaViewerWindow : Window
         var kindText = message.Kind == "video" ? "Video" : "Image";
         Title = $"{kindText} - {message.FileName} - Kestrel";
         Loaded += (_, _) => OpenMedia();
+    }
+
+    private static void EnsureVideoCodecs()
+    {
+        lock (VideoInitLock)
+        {
+            if (_videoCoreReady) return;
+            var dir = Path.Combine(AppContext.BaseDirectory, "libvlc", "win-x64");
+            if (!File.Exists(Path.Combine(dir, "libvlc.dll")))
+                throw new InvalidOperationException("The bundled video codecs are missing from the Kestrel folder.");
+            LibVLCSharp.Shared.Core.Initialize(dir);
+            _videoCoreReady = true;
+        }
     }
 
     private void OpenMedia()
@@ -45,125 +72,163 @@ public partial class MediaViewerWindow : Window
 
         if (_message.Kind == "image")
         {
-            try
+            var bitmap = ImageCodec.Decode(bytes);
+            if (bitmap is null)
             {
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.StreamSource = new MemoryStream(bytes);
-                bitmap.EndInit();
-                bitmap.Freeze();
-                ImageView.Source = bitmap;
-                ImageView.Visibility = Visibility.Visible;
+                ShowMessage("This image cannot be shown. The file may be damaged or use an unknown image format.");
+                return;
             }
-            catch
-            {
-                ShowMessage("This image cannot be shown. The file may use an unsupported image format.");
-            }
+            ImageView.Source = bitmap;
+            ImageView.Visibility = Visibility.Visible;
             return;
         }
 
-        // Video: serve the decrypted bytes from memory on a private loopback address.
+        // Video: bundled LibVLC reads the decrypted bytes from memory.
         try
         {
-            _server = new LoopbackMediaServer(bytes, _message.Mime);
-            VideoPlayer.Visibility = Visibility.Visible;
+            EnsureVideoCodecs();
+            _libVlc = new LibVLC("--no-video-title-show");
+            _stream = new MemoryStream(bytes, writable: false);
+            _mediaInput = new StreamMediaInput(_stream);
+            _videoMedia = new Media(_libVlc, _mediaInput);
+            _mediaPlayer = new MediaPlayer(_libVlc);
+            _mediaPlayer.Volume = 80;
+            _mediaPlayer.Playing += (_, _) => OnPlayerThread(() =>
+            {
+                if (_closing) return;
+                _playing = true;
+                _ended = false;
+                PlayPauseButton.Content = "Pause";
+            });
+            _mediaPlayer.Paused += (_, _) => OnPlayerThread(() =>
+            {
+                if (_closing) return;
+                _playing = false;
+                PlayPauseButton.Content = "Play";
+            });
+            _mediaPlayer.LengthChanged += (_, e) => OnPlayerThread(() =>
+            {
+                if (_closing) return;
+                _lengthMs = e.Length;
+                if (_lengthMs > 0)
+                {
+                    _settingSlider = true;
+                    PositionSlider.Maximum = Math.Max(1, _lengthMs / 1000.0);
+                    _settingSlider = false;
+                }
+                UpdateTimeText();
+            });
+            _mediaPlayer.EndReached += (_, _) => OnPlayerThread(() =>
+            {
+                if (_closing) return;
+                _playing = false;
+                _ended = true;
+                PlayPauseButton.Content = "Play";
+                if (_lengthMs > 0)
+                {
+                    _settingSlider = true;
+                    PositionSlider.Value = PositionSlider.Maximum;
+                    _settingSlider = false;
+                }
+                TimeText.Text = $"{Format(_lengthMs)} / {Format(_lengthMs)}";
+            });
+            _mediaPlayer.EncounteredError += (_, _) => OnPlayerThread(() =>
+            {
+                if (_closing) return;
+                ShowMessage("This video cannot be played. The file may be damaged or use an unknown format.");
+                CleanupPlayer();
+            });
+
+            VideoView.MediaPlayer = _mediaPlayer;
+            VideoView.Visibility = Visibility.Visible;
             VideoControls.Visibility = Visibility.Visible;
-            VideoPlayer.Source = _server.Uri;
-            // LoadedBehavior is Manual: Play() starts loading and then playback.
-            VideoPlayer.Play();
             _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
             _timer.Tick += Timer_Tick;
             _timer.Start();
+            _mediaPlayer.Play(_videoMedia);
         }
         catch (Exception ex)
         {
             ShowMessage("This video cannot be played. " + ex.Message);
+            CleanupPlayer();
         }
+    }
+
+    private void OnPlayerThread(Action action)
+    {
+        if (_closing) return;
+        Dispatcher.BeginInvoke(action);
     }
 
     private void ShowMessage(string text)
     {
         ImageView.Visibility = Visibility.Collapsed;
-        VideoPlayer.Visibility = Visibility.Collapsed;
+        VideoView.Visibility = Visibility.Collapsed;
         VideoControls.Visibility = Visibility.Collapsed;
         MessageText.Text = text;
         MessagePanel.Visibility = Visibility.Visible;
     }
 
-    private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e)
+    private void Timer_Tick(object? sender, EventArgs e)
     {
-        if (VideoPlayer.NaturalDuration.HasTimeSpan)
+        if (_closing || _mediaPlayer is null || _dragging) return;
+        try
         {
-            var seconds = VideoPlayer.NaturalDuration.TimeSpan.TotalSeconds;
-            _settingSlider = true;
-            PositionSlider.Maximum = Math.Max(1, seconds);
-            PositionSlider.Value = 0;
-            _settingSlider = false;
+            var pos = _mediaPlayer.Time;
+            var length = _mediaPlayer.Length;
+            if (length > 0 && _lengthMs != length)
+            {
+                _lengthMs = length;
+                _settingSlider = true;
+                PositionSlider.Maximum = Math.Max(1, _lengthMs / 1000.0);
+                _settingSlider = false;
+            }
+            if (_lengthMs > 0 && pos >= 0 && !_ended)
+            {
+                _settingSlider = true;
+                PositionSlider.Value = Math.Clamp(pos / 1000.0, PositionSlider.Minimum, PositionSlider.Maximum);
+                _settingSlider = false;
+            }
+            UpdateTimeText(pos);
         }
-        VideoPlayer.Volume = 0.8;
-        VideoPlayer.Play();
-        _playing = true;
-        PlayPauseButton.Content = "Pause";
-        UpdateTimeText();
-    }
-
-    private void VideoPlayer_MediaEnded(object sender, RoutedEventArgs e)
-    {
-        _playing = false;
-        PlayPauseButton.Content = "Play";
-        if (VideoPlayer.NaturalDuration.HasTimeSpan)
+        catch
         {
-            _settingSlider = true;
-            PositionSlider.Value = PositionSlider.Maximum;
-            _settingSlider = false;
+            // The player is closing.
         }
-        UpdateTimeText();
-    }
-
-    private void VideoPlayer_MediaFailed(object sender, ExceptionRoutedEventArgs e)
-    {
-        _playing = false;
-        ShowMessage("This video cannot be played. Windows may not have the codec for this video format.");
     }
 
     private void PlayPauseButton_Click(object sender, RoutedEventArgs e)
     {
-        if (VideoPlayer.Source is null) return;
-        if (_playing)
+        if (_mediaPlayer is null) return;
+        try
         {
-            VideoPlayer.Pause();
-            _playing = false;
-            PlayPauseButton.Content = "Play";
-        }
-        else
-        {
-            if (VideoPlayer.NaturalDuration.HasTimeSpan &&
-                VideoPlayer.Position >= VideoPlayer.NaturalDuration.TimeSpan)
+            if (_playing)
             {
-                VideoPlayer.Position = TimeSpan.Zero;
+                _mediaPlayer.SetPause(true);
             }
-            VideoPlayer.Play();
-            _playing = true;
-            PlayPauseButton.Content = "Pause";
+            else if (_ended)
+            {
+                _ended = false;
+                // LibVLC needs the media again to replay after EndReached.
+                if (_videoMedia is not null) _mediaPlayer.Play(_videoMedia);
+            }
+            else
+            {
+                _mediaPlayer.Play();
+            }
         }
-    }
-
-    private void Timer_Tick(object? sender, EventArgs e)
-    {
-        if (_dragging || !VideoPlayer.NaturalDuration.HasTimeSpan) return;
-        _settingSlider = true;
-        PositionSlider.Value = Math.Min(PositionSlider.Maximum, VideoPlayer.Position.TotalSeconds);
-        _settingSlider = false;
-        UpdateTimeText();
+        catch
+        {
+            ShowMessage("This video cannot be played.");
+        }
     }
 
     private void PositionSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_settingSlider || _dragging || !VideoPlayer.NaturalDuration.HasTimeSpan) return;
-        try { VideoPlayer.Position = TimeSpan.FromSeconds(e.NewValue); }
+        if (_settingSlider || _dragging || _lengthMs <= 0 || _mediaPlayer is null) return;
+        try { _mediaPlayer.Time = (long)Math.Round(e.NewValue * 1000.0); }
         catch { /* the player is not ready */ }
-        UpdateTimeText();
+        UpdateTimeText((long)Math.Round(e.NewValue * 1000.0));
     }
 
     private void PositionSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -173,40 +238,54 @@ public partial class MediaViewerWindow : Window
 
     private void PositionSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (VideoPlayer.NaturalDuration.HasTimeSpan)
+        if (_lengthMs > 0 && _mediaPlayer is not null)
         {
-            try { VideoPlayer.Position = TimeSpan.FromSeconds(PositionSlider.Value); }
+            try { _mediaPlayer.Time = (long)Math.Round(PositionSlider.Value * 1000.0); }
             catch { /* the player is not ready */ }
         }
         _dragging = false;
         UpdateTimeText();
     }
 
-    private void UpdateTimeText()
+    private void UpdateTimeText(long? positionMs = null)
     {
-        var pos = VideoPlayer.Position;
-        var total = VideoPlayer.NaturalDuration.HasTimeSpan ? VideoPlayer.NaturalDuration.TimeSpan : TimeSpan.Zero;
-        TimeText.Text = $"{Format(pos)} / {Format(total)}";
+        long pos = positionMs ?? 0;
+        if (_mediaPlayer is not null && positionMs is null)
+        {
+            try { pos = Math.Max(0, _mediaPlayer.Time); } catch { pos = 0; }
+        }
+        TimeText.Text = $"{Format(pos)} / {Format(_lengthMs)}";
     }
 
-    private static string Format(TimeSpan t) => $"{(int)t.TotalMinutes}:{t.Seconds:00}";
+    private static string Format(long ms)
+    {
+        if (ms < 0) ms = 0;
+        var t = TimeSpan.FromMilliseconds(ms);
+        return $"{(int)t.TotalMinutes}:{t.Seconds:00}";
+    }
+
+    private void CleanupPlayer()
+    {
+        try { VideoView.MediaPlayer = null; } catch { /* ignore */ }
+        try { _mediaPlayer?.Stop(); } catch { /* ignore */ }
+        try { _mediaPlayer?.Dispose(); } catch { /* ignore */ }
+        _mediaPlayer = null;
+        try { _videoMedia?.Dispose(); } catch { /* ignore */ }
+        _videoMedia = null;
+        _mediaInput = null;
+        try { _stream?.Dispose(); } catch { /* ignore */ }
+        _stream = null;
+        try { _libVlc?.Dispose(); } catch { /* ignore */ }
+        _libVlc = null;
+    }
 
     private void Cleanup()
     {
+        if (_closing) return;
+        _closing = true;
         _timer?.Stop();
         _timer = null;
-        try
-        {
-            VideoPlayer.Stop();
-            VideoPlayer.Source = null;
-            VideoPlayer.Close();
-        }
-        catch
-        {
-            // The player may already be closed.
-        }
-        _server?.Dispose();
-        _server = null;
+        CleanupPlayer();
         ImageView.Source = null;
     }
 

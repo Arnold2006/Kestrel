@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.7.0-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.8.0-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.7.0-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.8.0-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -133,10 +133,16 @@ The app needs an internet connection.
   The file key comes from the account read key and the media ID through
   HKDF-SHA256; the file is sealed with XChaCha20-Poly1305. The relay
   only sees the same kind of opaque packets as for text.
-- Media viewer: images and videos open inside Kestrel. Images are
-  decoded in memory. Videos are decrypted in memory and served to the
-  app's own player on a private `127.0.0.1` address with a random port
-  and path token. Nothing is written to the Windows temp folder.
+- Media viewer: images and videos open inside Kestrel. The app carries
+  its own codecs, so it does not use the Windows codecs.
+  - Images are decoded in memory with the bundled SkiaSharp codecs:
+    JPEG, PNG, GIF, WebP, BMP and TIFF. The chat thumbnail uses the same
+    decoder.
+  - Video and audio play with the bundled VLC player and codecs (LibVLC).
+    The decrypted bytes go to the player from memory. Common formats
+    such as MP4 (H.264/H.265/AAC), WebM (VP8/VP9/Opus), MKV, MOV, AVI and
+    WMV play without extra Windows codec packs.
+  - Nothing is written to the Windows temp folder.
 - Heartbeat: about every 60 seconds, with ±15% jitter, while the app
   is unlocked and a relay is set.
 
@@ -183,7 +189,8 @@ Run `dotnet test` to check them on your computer.
   That is the next server step.
 - There is no message delivery receipt and no offline queue limit
   warning in the app.
-- Video playback uses the codecs that Windows has. Common MP4 (H.264/AAC)
-  videos play; a file with a missing codec shows a message.
 - A media file is limited to 50 MB. A transfer that is cut in the middle
   by closing the app does not continue after restart.
+- Animated GIF and WebP images show their first frame in the viewer.
+- LibVLCSharp and LibVLC are licensed under LGPL-2.1-or-later. The MSI
+  includes the libvlc x64 files in the `libvlc\win-x64` folder.

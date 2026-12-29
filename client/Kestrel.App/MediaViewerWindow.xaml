@@ -1,6 +1,7 @@
 <Window x:Class="Kestrel.App.MediaViewerWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vlc="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF"
         Title="Media" Height="640" Width="900" MinHeight="420" MinWidth="560"
         Background="#111111" WindowStartupLocation="CenterOwner"
         Closing="Window_Closing">
@@ -11,16 +12,13 @@
         </Grid.RowDefinitions>
 
         <Grid Grid.Row="0" Background="#111111">
-            <!-- Image viewer -->
+            <!-- Image viewer (SkiaSharp codecs) -->
             <Image x:Name="ImageView" Stretch="Uniform" Margin="8"
                    HorizontalAlignment="Center" VerticalAlignment="Center"
                    RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed"/>
 
-            <!-- Video viewer -->
-            <MediaElement x:Name="VideoPlayer" LoadedBehavior="Manual" UnloadedBehavior="Stop"
-                          Stretch="Uniform" ScrubbingEnabled="True" Visibility="Collapsed"
-                          MediaOpened="VideoPlayer_MediaOpened" MediaEnded="VideoPlayer_MediaEnded"
-                          MediaFailed="VideoPlayer_MediaFailed"/>
+            <!-- Video viewer (bundled LibVLC codecs, reads from memory) -->
+            <vlc:VideoView x:Name="VideoView" Visibility="Collapsed"/>
 
             <!-- Error text -->
             <Border x:Name="MessagePanel" Background="#111111" Visibility="Collapsed">

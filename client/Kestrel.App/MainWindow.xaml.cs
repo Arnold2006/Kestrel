@@ -5,7 +5,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Kestrel.Core;
@@ -570,14 +569,7 @@ public partial class MainWindow : Window
             try
             {
                 var bytes = _mediaStore.Read(mediaId);
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.DecodePixelWidth = 360;
-                bitmap.StreamSource = new MemoryStream(bytes);
-                bitmap.EndInit();
-                bitmap.Freeze();
-                result = bitmap;
+                result = ImageCodec.Decode(bytes, 360);
             }
             catch
             {
