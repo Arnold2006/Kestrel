@@ -5,7 +5,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Kestrel.Core;
 using Kestrel.Core.Crypto;
 using Kestrel.Core.Net;
@@ -28,6 +30,13 @@ public sealed class MessageItem
     public Brush Background { get; init; } = Brushes.Transparent;
     public Brush Foreground { get; init; } = Brushes.Black;
     public Brush TimeForeground { get; init; } = Brushes.Gray;
+    public Visibility TextVisibility { get; init; } = Visibility.Visible;
+    public Visibility MediaVisibility { get; init; } = Visibility.Collapsed;
+    public Visibility ImageVisibility { get; init; } = Visibility.Collapsed;
+    public ImageSource? Preview { get; init; }
+    public string MediaTitle { get; init; } = "";
+    public string OpenLabel { get; init; } = "Open";
+    public string MediaId { get; init; } = "";
 }
 
 public partial class MainWindow : Window
@@ -45,6 +54,8 @@ public partial class MainWindow : Window
     private StoreData? _store;
     private RelayClient? _relay;
     private Messenger? _messenger;
+    private MediaStore? _mediaStore;
+    private readonly Dictionary<string, ImageSource?> _previewCache = new();
     private readonly ObservableCollection<ContactItem> _contacts = new();
     private readonly List<MessageItem> _messages = new();
     private Contact? _selected;
@@ -284,6 +295,8 @@ public partial class MainWindow : Window
     {
         if (_store?.Account is null || _vault is null) return;
 
+        _mediaStore = new MediaStore(_dataDir, _store.Account.ReadKey);
+        _previewCache.Clear();
         HeaderName.Text = _store.Account.Name;
         HeaderId.Text = "Your private messenger";
         _contacts.Clear();
@@ -337,7 +350,7 @@ public partial class MainWindow : Window
         try
         {
             _relay = new RelayClient(_settings.RelayUrl, _tor.SocksUrl);
-            _messenger = new Messenger(_store, _relay, SaveStore);
+            _messenger = new Messenger(_store, _relay, SaveStore, _mediaStore);
             return true;
         }
         catch
@@ -375,6 +388,8 @@ public partial class MainWindow : Window
         _relay?.Dispose();
         _relay = null;
         _messenger = null;
+        _mediaStore = null;
+        _previewCache.Clear();
         lock (_vault ?? new object()) _vault?.Lock();
         _vault = null;
         _store = null;
@@ -460,9 +475,16 @@ public partial class MainWindow : Window
     {
         _selected = (ContactsList.SelectedItem as ContactItem)?.Contact;
         RefreshMessages();
-        InputBox.IsEnabled = _selected is not null;
-        SendButton.IsEnabled = _selected is not null;
+        UpdateComposerState();
         UpdateEmptyHint();
+    }
+
+    private void UpdateComposerState()
+    {
+        var can = _selected is not null;
+        InputBox.IsEnabled = can;
+        SendButton.IsEnabled = can;
+        MediaButton.IsEnabled = can;
     }
 
     private void UpdateEmptyHint()
@@ -493,21 +515,94 @@ public partial class MainWindow : Window
             foreach (var m in _selected.Messages)
             {
                 var time = DateTimeOffset.FromUnixTimeSeconds(m.Timestamp).ToLocalTime().ToString("dd-MM HH:mm");
-                _messages.Add(new MessageItem
+                if (m.IsMedia)
                 {
-                    Text = m.Text,
-                    TimeText = time,
-                    Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                    Background = m.FromMe ? MineBrush : TheirBrush,
-                    Foreground = m.FromMe ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
-                    TimeForeground = m.FromMe ? MineTimeBrush : TheirTimeBrush,
-                });
+                    var kindText = m.Kind == "video" ? "Video" : "Image";
+                    ImageSource? preview = null;
+                    var imageVisibility = Visibility.Collapsed;
+                    if (m.Kind == "image")
+                    {
+                        preview = LoadPreview(m.MediaId);
+                        if (preview is not null) imageVisibility = Visibility.Visible;
+                    }
+                    _messages.Add(new MessageItem
+                    {
+                        TimeText = time,
+                        Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                        Background = m.FromMe ? MineBrush : TheirBrush,
+                        Foreground = m.FromMe ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+                        TimeForeground = m.FromMe ? MineTimeBrush : TheirTimeBrush,
+                        TextVisibility = Visibility.Collapsed,
+                        MediaVisibility = Visibility.Visible,
+                        ImageVisibility = imageVisibility,
+                        Preview = preview,
+                        MediaTitle = $"{kindText}: {m.FileName} ({FormatSize(m.Size)})",
+                        OpenLabel = m.Kind == "video" ? "Open video" : "Open image",
+                        MediaId = m.MediaId,
+                    });
+                }
+                else
+                {
+                    _messages.Add(new MessageItem
+                    {
+                        Text = m.Text,
+                        TimeText = time,
+                        Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                        Background = m.FromMe ? MineBrush : TheirBrush,
+                        Foreground = m.FromMe ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+                        TimeForeground = m.FromMe ? MineTimeBrush : TheirTimeBrush,
+                    });
+                }
             }
         }
         MessagesList.ItemsSource = null;
         MessagesList.ItemsSource = _messages;
         MessageScroll.ScrollToEnd();
         UpdateEmptyHint();
+    }
+
+    private ImageSource? LoadPreview(string mediaId)
+    {
+        if (_previewCache.TryGetValue(mediaId, out var cached)) return cached;
+        ImageSource? result = null;
+        if (_mediaStore is not null)
+        {
+            try
+            {
+                var bytes = _mediaStore.Read(mediaId);
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.DecodePixelWidth = 360;
+                bitmap.StreamSource = new MemoryStream(bytes);
+                bitmap.EndInit();
+                bitmap.Freeze();
+                result = bitmap;
+            }
+            catch
+            {
+                result = null;
+            }
+        }
+        _previewCache[mediaId] = result;
+        return result;
+    }
+
+    private static string FormatSize(long bytes)
+    {
+        if (bytes < 1024) return bytes + " bytes";
+        if (bytes < 1024 * 1024) return (bytes / 1024.0).ToString("0.0") + " KB";
+        return (bytes / (1024.0 * 1024.0)).ToString("0.0") + " MB";
+    }
+
+    private void MediaOpen_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selected is null || _mediaStore is null) return;
+        if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
+        var msg = _selected.Messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
+        if (msg is null) return;
+        var win = new MediaViewerWindow(_mediaStore, msg) { Owner = this };
+        win.ShowDialog();
     }
 
     private void MessageBox_KeyDown(object sender, KeyEventArgs e)
@@ -526,8 +621,7 @@ public partial class MainWindow : Window
             return;
         }
         _uiBusy = true;
-        SendButton.IsEnabled = false;
-        InputBox.IsEnabled = false;
+        UpdateComposerState();
         var contact = _selected;
         await _netLock.WaitAsync();
         try
@@ -545,9 +639,84 @@ public partial class MainWindow : Window
         {
             _netLock.Release();
             _uiBusy = false;
-            SendButton.IsEnabled = true;
-            InputBox.IsEnabled = true;
-            InputBox.Focus();
+            UpdateComposerState();
+            if (InputBox.IsEnabled) InputBox.Focus();
+        }
+    }
+
+    private async void MediaButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_uiBusy || _selected is null || _messenger is null || _mediaStore is null) return;
+        var dlg = new OpenFileDialog
+        {
+            Title = "Send image or video",
+            Filter = "Images and videos|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi|" +
+                     "Images|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff|" +
+                     "Videos|*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        var path = dlg.FileName;
+        if (!MediaTypes.TryGet(Path.GetFileName(path), out var info))
+        {
+            StatusText.Text = "This file type is not supported. Use common image or video files.";
+            return;
+        }
+        FileInfo fileInfo;
+        try { fileInfo = new FileInfo(path); }
+        catch
+        {
+            StatusText.Text = "Kestrel cannot read this file.";
+            return;
+        }
+        if (!fileInfo.Exists)
+        {
+            StatusText.Text = "The file does not exist.";
+            return;
+        }
+        if (fileInfo.Length == 0)
+        {
+            StatusText.Text = "The file is empty.";
+            return;
+        }
+        if (fileInfo.Length > MediaLimits.MaxMediaBytes)
+        {
+            StatusText.Text = "The file is too large. Use a file up to 50 MB.";
+            return;
+        }
+
+        _uiBusy = true;
+        UpdateComposerState();
+        var contact = _selected;
+        var messenger = _messenger;
+        var kind = info.Kind;
+        var kindText = kind == "video" ? "Video" : "Image";
+        var fileName = fileInfo.Name;
+        var mime = info.Mime;
+        await _netLock.WaitAsync();
+        try
+        {
+            var bytes = await File.ReadAllBytesAsync(path);
+            await Task.Run(() => messenger.SendMediaAsync(contact, bytes, kind, fileName, mime, "",
+                (done, total) => Dispatcher.InvokeAsync(() =>
+                {
+                    if (MainPanel.Visibility == Visibility.Visible)
+                        StatusText.Text = $"Sending {kindText.ToLowerInvariant()}… {done}/{total}";
+                })));
+            RefreshMessages();
+            StatusText.Text = kindText + " sent.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = kindText + " not sent: " + ex.Message;
+        }
+        finally
+        {
+            _netLock.Release();
+            _uiBusy = false;
+            UpdateComposerState();
+            if (InputBox.IsEnabled) InputBox.Focus();
         }
     }
 
@@ -642,6 +811,7 @@ public partial class MainWindow : Window
         HeaderId.Text = "";
         InputBox.Text = "";
         _selected = null;
+        UpdateComposerState();
         EmptyHint.Visibility = Visibility.Collapsed;
         _dataDir = "";
         _vaultPath = "";

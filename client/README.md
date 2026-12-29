@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.6.0-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.7.0-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.6.0-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.7.0-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -127,6 +127,16 @@ The app needs an internet connection.
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
 - Padding: messages are padded to 256-byte buckets.
+- Images and videos: click **Image or video**, pick a file (up to 50 MB),
+  and Kestrel sends it as ordered encrypted chunks. The receiver joins
+  the chunks and saves one sealed file `<base>\<username>\media\<id>.kmedia`.
+  The file key comes from the account read key and the media ID through
+  HKDF-SHA256; the file is sealed with XChaCha20-Poly1305. The relay
+  only sees the same kind of opaque packets as for text.
+- Media viewer: images and videos open inside Kestrel. Images are
+  decoded in memory. Videos are decrypted in memory and served to the
+  app's own player on a private `127.0.0.1` address with a random port
+  and path token. Nothing is written to the Windows temp folder.
 - Heartbeat: about every 60 seconds, with ±15% jitter, while the app
   is unlocked and a relay is set.
 
@@ -146,6 +156,10 @@ The app needs an internet connection.
   packets on the relay contain no plaintext.
 - Heartbeat: jitter range, online status after heartbeat.
 - Tor log: reads the bootstrap percent from Tor log lines.
+- Media: the encrypted media file is sealed in the user media folder;
+  images and videos are sent in chunks below the relay packet limit,
+  the receiver gets the same bytes, the vault keeps only message
+  details, and bad media input is rejected.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
 - Users: the user folder is `<base>\<username>`; two users log in with
@@ -169,3 +183,7 @@ Run `dotnet test` to check them on your computer.
   That is the next server step.
 - There is no message delivery receipt and no offline queue limit
   warning in the app.
+- Video playback uses the codecs that Windows has. Common MP4 (H.264/AAC)
+  videos play; a file with a missing codec shows a message.
+- A media file is limited to 50 MB. A transfer that is cut in the middle
+  by closing the app does not continue after restart.

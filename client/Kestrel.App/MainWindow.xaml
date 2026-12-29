@@ -121,7 +121,18 @@
                                     <Border HorizontalAlignment="{Binding Alignment}" Background="{Binding Background}"
                                             CornerRadius="8" Padding="10,6" Margin="0,3" MaxWidth="520">
                                         <StackPanel>
-                                            <TextBlock Text="{Binding Text}" TextWrapping="Wrap" FontSize="14" Foreground="{Binding Foreground}"/>
+                                            <StackPanel Visibility="{Binding TextVisibility}">
+                                                <TextBlock Text="{Binding Text}" TextWrapping="Wrap" FontSize="14" Foreground="{Binding Foreground}"/>
+                                            </StackPanel>
+                                            <StackPanel Visibility="{Binding MediaVisibility}">
+                                                <Image Source="{Binding Preview}" MaxWidth="360" MaxHeight="260" Stretch="Uniform"
+                                                       HorizontalAlignment="Left" Margin="0,0,0,6" Visibility="{Binding ImageVisibility}"/>
+                                                <TextBlock Text="{Binding MediaTitle}" TextWrapping="Wrap" FontSize="12"
+                                                           Foreground="{Binding Foreground}" MaxWidth="340"/>
+                                                <Button Content="{Binding OpenLabel}" Tag="{Binding MediaId}"
+                                                        Click="MediaOpen_Click" HorizontalAlignment="Left"
+                                                        Margin="0,8,0,0" Padding="10,4"/>
+                                            </StackPanel>
                                             <TextBlock Text="{Binding TimeText}" FontSize="10" Foreground="{Binding TimeForeground}"
                                                        HorizontalAlignment="Right" Margin="0,2,0,0"/>
                                         </StackPanel>
@@ -133,12 +144,16 @@
                     <Border Grid.Row="1" Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="0,1,0,0" Padding="12">
                         <Grid>
                             <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="InputBox" Grid.Column="0" MinHeight="36" MaxLength="8000" TextWrapping="Wrap"
+                            <Button x:Name="MediaButton" Grid.Column="0" Content="Image or video"
+                                    ToolTip="Send an image or a video" Margin="0,0,8,0"
+                                    Click="MediaButton_Click" IsEnabled="False"/>
+                            <TextBox x:Name="InputBox" Grid.Column="1" MinHeight="36" MaxLength="8000" TextWrapping="Wrap"
                                      AcceptsReturn="False" KeyDown="MessageBox_KeyDown" IsEnabled="False"/>
-                            <Button x:Name="SendButton" Grid.Column="1" Content="Send" Margin="8,0,0,0"
+                            <Button x:Name="SendButton" Grid.Column="2" Content="Send" Margin="8,0,0,0"
                                     Style="{StaticResource PrimaryButton}" Click="SendButton_Click" IsEnabled="False"/>
                         </Grid>
                     </Border>

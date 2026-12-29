@@ -6,9 +6,22 @@ namespace Kestrel.Core.Crypto;
 /// <summary>Plain chat message envelope, sent inside the encrypted packet.</summary>
 public sealed class ChatEnvelope
 {
+    /// <summary>"text" or "media_chunk".</summary>
     public string Type { get; set; } = "text";
     public string Body { get; set; } = "";
     public long Timestamp { get; set; }
+
+    // Media chunk fields. One image or video is split into ordered chunks.
+    public string? TransferId { get; set; }
+    public int Index { get; set; }
+    public int Total { get; set; }
+    /// <summary>"image" or "video".</summary>
+    public string? Kind { get; set; }
+    public string? FileName { get; set; }
+    public string? Mime { get; set; }
+    public long Size { get; set; }
+    public string? Caption { get; set; }
+    public byte[]? Data { get; set; }
 }
 
 /// <summary>

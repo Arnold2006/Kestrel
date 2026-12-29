@@ -1,0 +1,248 @@
+using System.Text;
+using Kestrel.Core.Crypto;
+using Kestrel.Core.Net;
+using Kestrel.Core.Storage;
+using Xunit;
+
+namespace Kestrel.Core.Tests;
+
+public class MediaStoreTests
+{
+    private static string TempDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    [Fact]
+    public void MediaFileIsEncryptedInTheUserMediaFolder()
+    {
+        var dir = TempDir();
+        try
+        {
+            var readKey = Bytes.BytesToHex(Bytes.Random(32));
+            var store = new MediaStore(dir, readKey);
+            var mediaId = Bytes.BytesToHex(Bytes.Random(16));
+            var data = Encoding.UTF8.GetBytes("SECRET_PHOTO_MARKER_12345 and more bytes");
+            store.Save(mediaId, data);
+
+            Assert.True(store.Exists(mediaId));
+            var file = Path.Combine(dir, "media", mediaId + ".kmedia");
+            Assert.True(File.Exists(file));
+            Assert.Equal(dir, Path.GetDirectoryName(Path.GetDirectoryName(file)));
+
+            var raw = File.ReadAllBytes(file);
+            Assert.DoesNotContain("SECRET_PHOTO_MARKER", Encoding.UTF8.GetString(raw));
+            Assert.Equal(data, store.Read(mediaId));
+
+            // Another user's read key cannot open the file.
+            var other = new MediaStore(dir, Bytes.BytesToHex(Bytes.Random(32)));
+            Assert.Throws<MediaStoreException>(() => other.Read(mediaId));
+
+            // A changed file is rejected.
+            raw[^1] ^= 0x01;
+            File.WriteAllBytes(file, raw);
+            Assert.Throws<MediaStoreException>(() => store.Read(mediaId));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void MissingMediaAndBadIdAreRejected()
+    {
+        var dir = TempDir();
+        try
+        {
+            var store = new MediaStore(dir, Bytes.BytesToHex(Bytes.Random(32)));
+            Assert.Throws<MediaStoreException>(() => store.Read(new string('a', 32)));
+            Assert.Throws<ArgumentException>(() => store.Read("../kestrel.vault"));
+            Assert.Throws<ArgumentException>(() => store.Save("not-hex", new byte[1]));
+            Assert.False(MediaStore.IsValidMediaId("not-hex"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void FileTypesAndNamesAreChecked()
+    {
+        Assert.True(MediaTypes.TryGet("Holiday.JPG", out var image));
+        Assert.Equal("image", image.Kind);
+        Assert.Equal("image/jpeg", image.Mime);
+        Assert.True(MediaTypes.TryGet("clip.mp4", out var video));
+        Assert.Equal("video", video.Kind);
+        Assert.False(MediaTypes.TryGet("program.exe", out _));
+        Assert.False(MediaTypes.IsAllowed("image", "video/mp4"));
+        Assert.Equal("photo.jpg", MediaTypes.CleanFileName(@"C:\Users\Ole\Pictures\photo.jpg"));
+        Assert.Equal("clip.mp4", MediaTypes.CleanFileName("../../clip.mp4"));
+        Assert.Equal("media", MediaTypes.CleanFileName("   "));
+    }
+}
+
+public class MediaMessengerTests
+{
+    private sealed class TestUser : IDisposable
+    {
+        public AccountData Account = null!;
+        public StoreData Store = null!;
+        public Vault Vault = null!;
+        public RelayClient Relay = null!;
+        public MediaStore Media = null!;
+        public Messenger Messenger = null!;
+        public string Dir = "";
+
+        public void Dispose()
+        {
+            Relay.Dispose();
+            try { Directory.Delete(Dir, true); } catch { /* best effort */ }
+        }
+    }
+
+    private static TestUser NewUser(string name, string relayUrl)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-tests-" + Guid.NewGuid().ToString("N"));
+        var vault = new Vault(Path.Combine(dir, "kestrel.vault"));
+        vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+        var account = AccountFactory.NewAccount(name);
+        var store = new StoreData { Account = account };
+        vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(store));
+        var relay = new RelayClient(relayUrl);
+        var media = new MediaStore(dir, account.ReadKey);
+        var messenger = new Messenger(store, relay,
+            () => vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(store)), media);
+        return new TestUser
+        {
+            Account = account,
+            Store = store,
+            Vault = vault,
+            Relay = relay,
+            Media = media,
+            Messenger = messenger,
+            Dir = dir,
+        };
+    }
+
+    private static Contact AddContact(StoreData store, Invite invite, string name)
+    {
+        var c = new Contact
+        {
+            Name = name,
+            UserId = invite.UserId,
+            MailboxId = invite.MailboxId,
+            SignedPreKey = invite.SignedPreKey,
+            SignedPreKeySig = invite.SignedPreKeySig,
+            SignedPreKeyId = invite.SignedPreKeyId,
+            OneTimePreKey = invite.OneTimePreKey,
+            OneTimePreKeyId = invite.OneTimePreKeyId,
+        };
+        store.Contacts.Add(c);
+        return c;
+    }
+
+    private static byte[] MakeFile(int size, string marker)
+    {
+        var data = new byte[size];
+        new Random(12345 + size).NextBytes(data);
+        var m = Encoding.UTF8.GetBytes(marker);
+        Buffer.BlockCopy(m, 0, data, 0, Math.Min(m.Length, data.Length));
+        return data;
+    }
+
+    [Fact]
+    public async Task ImageIsSentInChunksAndReceivedIntoTheMediaFolder()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        // 1.5 MiB needs three chunks. Put a marker that must never appear on the relay.
+        var image = MakeFile(1536 * 1024 + 17, "SECRET_IMAGE_DATA_MARKER");
+        var progress = new List<(int Done, int Total)>();
+        await alice.Messenger.SendMediaAsync(bobInAlice, image, "image", "photo.jpg", "image/jpeg",
+            progress: (done, total) => progress.Add((done, total)));
+
+        Assert.True(progress.Count >= 3);
+        Assert.Equal(progress[^1], progress[^1] with { Done = progress[^1].Total });
+        Assert.Equal(progress[^1].Total, relay.Deposited.Count);
+        foreach (var packet in relay.Deposited)
+        {
+            Assert.True(packet.Length <= relay.MaxPacketBytes);
+            Assert.True(packet.Length <= 1048576);
+            Assert.DoesNotContain("SECRET_IMAGE_DATA_MARKER", Encoding.UTF8.GetString(packet));
+        }
+
+        // The sender keeps one message with details and one encrypted copy.
+        var sent = Assert.Single(alice.Store.Contacts[0].Messages);
+        Assert.Equal("image", sent.Kind);
+        Assert.Equal("photo.jpg", sent.FileName);
+        Assert.Equal(image.Length, sent.Size);
+        Assert.Equal(image, alice.Media.Read(sent.MediaId));
+        Assert.False(File.Exists(Path.Combine(alice.Dir, "media", sent.MediaId + ".jpg")));
+
+        var got = await bob.Messenger.ReceiveAsync();
+        var received = Assert.Single(got);
+        Assert.Equal("image", received.Message.Kind);
+        Assert.Equal("photo.jpg", received.Message.FileName);
+        Assert.Equal("image/jpeg", received.Message.Mime);
+        Assert.Equal(image.Length, received.Message.Size);
+        Assert.Equal(image, bob.Media.Read(received.Message.MediaId));
+        Assert.Single(bob.Store.Contacts[0].Messages);
+
+        // The ratchet still works after the media chunks.
+        var aliceInBob = bob.Store.Contacts[0];
+        await bob.Messenger.SendTextAsync(aliceInBob, "Got the photo");
+        var text = Assert.Single(await alice.Messenger.ReceiveAsync());
+        Assert.Equal("Got the photo", text.Message.Text);
+    }
+
+    [Fact]
+    public async Task VideoIsSentAndReceived()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var video = MakeFile(2200 * 1024 + 5, "SECRET_VIDEO_DATA_MARKER");
+        await alice.Messenger.SendMediaAsync(bobInAlice, video, "video", "clip.mp4", "video/mp4");
+        Assert.True(relay.Deposited.Count >= 4);
+
+        var got = await bob.Messenger.ReceiveAsync();
+        var received = Assert.Single(got);
+        Assert.Equal("video", received.Message.Kind);
+        Assert.Equal("clip.mp4", received.Message.FileName);
+        Assert.Equal("video/mp4", received.Message.Mime);
+        Assert.Equal(video.Length, received.Message.Size);
+        Assert.Equal(video, bob.Media.Read(received.Message.MediaId));
+
+        // The sender history has the message details only, not the 2 MB file bytes.
+        var vaultJson = System.Text.Json.JsonSerializer.Serialize(alice.Store);
+        Assert.True(vaultJson.Length < 20000);
+    }
+
+    [Fact]
+    public async Task BadMediaInputIsRejected()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(AccountFactory.NewAccount("Bob")).ToCode()), "Bob");
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            alice.Messenger.SendMediaAsync(bobInAlice, Array.Empty<byte>(), "image", "empty.jpg", "image/jpeg"));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            alice.Messenger.SendMediaAsync(bobInAlice, new byte[10], "image", "photo.exe", "application/octet-stream"));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            alice.Messenger.SendMediaAsync(bobInAlice, new byte[10], "text", "photo.jpg", "image/jpeg"));
+        Assert.Empty(relay.Deposited);
+        Assert.Empty(alice.Store.Contacts[0].Messages);
+    }
+}

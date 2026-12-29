@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Kestrel.Core.Crypto;
 
 namespace Kestrel.Core.Storage;
@@ -23,6 +24,15 @@ public sealed class ChatMessage
     public bool FromMe { get; set; }
     public string Text { get; set; } = "";
     public long Timestamp { get; set; }
+    /// <summary>"text", "image" or "video".</summary>
+    public string Kind { get; set; } = "text";
+    /// <summary>ID of the encrypted media file in the user folder.</summary>
+    public string MediaId { get; set; } = "";
+    public string FileName { get; set; } = "";
+    public string Mime { get; set; } = "";
+    public long Size { get; set; }
+
+    [JsonIgnore] public bool IsMedia => Kind is "image" or "video";
 }
 
 public sealed class Contact

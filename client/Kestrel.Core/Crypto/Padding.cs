@@ -7,7 +7,8 @@ namespace Kestrel.Core.Crypto;
 public static class Padding
 {
     public const int Bucket = 256;
-    public const int MaxMessageBytes = 256 * 1024;
+    /// <summary>One envelope can hold a media chunk. The sealed packet stays below the 1 MiB server limit.</summary>
+    public const int MaxMessageBytes = 900 * 1024;
 
     public static byte[] Pad(byte[] data)
     {
