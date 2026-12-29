@@ -1,0 +1,26 @@
+# Client build output and installer files (built by client/build.ps1)
+client/**/bin/
+client/**/obj/
+publish/
+dist/
+client/installer/payload/
+client/installer/obj/
+
+# Bundled Tor files (third-party download, not source)
+client/Kestrel.App/Tor/tor.exe
+client/Kestrel.App/Tor/geoip
+client/Kestrel.App/Tor/geoip6
+
+# Server build output (built by server/build.sh)
+server/kestral-server-amd64
+server/kestral-server-arm64
+
+# Freebuff local data
+.freebuff/
+
+# OS and editor files
+.vs/
+*.user
+*.suo
+Thumbs.db
+.DS_Store

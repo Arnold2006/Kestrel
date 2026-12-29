@@ -1,0 +1,192 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+
+namespace Kestrel.Core.Tests;
+
+/// <summary>
+/// Small in-memory relay for tests. It speaks the Kestral Server v1 HTTP API
+/// over a plain TCP socket on 127.0.0.1.
+/// </summary>
+public sealed class FakeRelay : IDisposable
+{
+    private sealed class Mailbox
+    {
+        public string ReadKeyHash = "";
+        public List<byte[]> Messages = new();
+        public long LastSeen;
+    }
+
+    private readonly TcpListener _listener;
+    private readonly Dictionary<string, Mailbox> _mailboxes = new();
+    private readonly object _lock = new();
+    private readonly CancellationTokenSource _cts = new();
+    public int MaxPacketBytes = 1048576;
+    public List<byte[]> Deposited = new();
+
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+    public string BaseUrl => $"http://127.0.0.1:{Port}";
+
+    public FakeRelay()
+    {
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        Task.Run(AcceptLoop);
+    }
+
+    private async Task AcceptLoop()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+            catch { return; }
+            _ = Task.Run(() => HandleClient(client));
+        }
+    }
+
+    private async Task HandleClient(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                var buf = new List<byte>();
+                var one = new byte[1];
+                while (true)
+                {
+                    var n = await stream.ReadAsync(one, 0, 1);
+                    if (n == 0) return;
+                    buf.Add(one[0]);
+                    var c = buf.Count;
+                    if (c >= 4 && buf[c - 4] == '\r' && buf[c - 3] == '\n' && buf[c - 2] == '\r' && buf[c - 1] == '\n')
+                        break;
+                }
+                var head = Encoding.ASCII.GetString(buf.ToArray());
+                var lines = head.Split("\r\n");
+                var requestLine = lines[0].Split(' ');
+                var method = requestLine[0];
+                var path = requestLine[1];
+                int contentLength = 0;
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var line in lines.Skip(1))
+                {
+                    if (line.Length == 0) continue;
+                    var idx = line.IndexOf(':');
+                    if (idx <= 0) continue;
+                    headers[line[..idx].Trim()] = line[(idx + 1)..].Trim();
+                }
+                if (headers.TryGetValue("Content-Length", out var cl)) contentLength = int.Parse(cl);
+                var body = new byte[contentLength];
+                int read = 0;
+                while (read < contentLength)
+                {
+                    var n = await stream.ReadAsync(body, read, contentLength - read);
+                    if (n == 0) break;
+                    read += n;
+                }
+
+                var (status, respBody, contentType) = Route(method, path, headers, body);
+                var statusText = status switch
+                {
+                    200 => "OK", 201 => "Created", 204 => "No Content", 400 => "Bad Request",
+                    401 => "Unauthorized", 404 => "Not Found", 409 => "Conflict",
+                    413 => "Payload Too Large", 507 => "Insufficient Storage", _ => "Error"
+                };
+                var respHead = $"HTTP/1.1 {status} {statusText}\r\nContent-Type: {contentType}\r\nContent-Length: {respBody.Length}\r\nConnection: close\r\n\r\n";
+                var headBytes = Encoding.ASCII.GetBytes(respHead);
+                await stream.WriteAsync(headBytes);
+                if (respBody.Length > 0) await stream.WriteAsync(respBody);
+            }
+            catch
+            {
+                // Test client went away.
+            }
+        }
+    }
+
+    private (int, byte[], string) Route(string method, string path, Dictionary<string, string> headers, byte[] body)
+    {
+        if (method == "GET" && path == "/healthz")
+            return (200, Encoding.ASCII.GetBytes("ok\n"), "text/plain");
+
+        var parts = path.Trim('/').Split('/');
+        // v1/mailboxes/{id}[/messages|/heartbeat|/status]
+        if (parts.Length < 3 || parts[0] != "v1" || parts[1] != "mailboxes")
+            return (404, Json(new { error = "not found" }), "application/json");
+        var id = parts[2];
+        if (id.Length != 64) return (400, Json(new { error = "id must be 64 hex characters" }), "application/json");
+
+        headers.TryGetValue("X-Kestral-Read-Key", out var readKey);
+
+        lock (_lock)
+        {
+            if (method == "PUT" && parts.Length == 3)
+            {
+                if (_mailboxes.ContainsKey(id))
+                    return (409, Json(new { error = "mailbox exists" }), "application/json");
+                var doc = JsonDocument.Parse(body);
+                var rk = doc.RootElement.GetProperty("read_key").GetString() ?? "";
+                if (rk.Length != 64) return (400, Json(new { error = "bad read key" }), "application/json");
+                _mailboxes[id] = new Mailbox { ReadKeyHash = Hash(rk) };
+                return (201, Json(new { ok = true }), "application/json");
+            }
+
+            if (!_mailboxes.TryGetValue(id, out var box))
+                return (404, Json(new { error = "mailbox not found" }), "application/json");
+
+            if (method == "POST" && parts.Length == 4 && parts[3] == "messages")
+            {
+                if (body.Length == 0) return (400, Json(new { error = "empty message" }), "application/json");
+                if (body.Length > MaxPacketBytes)
+                    return (413, Json(new { error = "message too big" }), "application/json");
+                box.Messages.Add((byte[])body.Clone());
+                Deposited.Add((byte[])body.Clone());
+                return (201, Json(new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }), "application/json");
+            }
+
+            if (method == "GET" && parts.Length == 4 && parts[3] == "messages")
+            {
+                if (readKey is null || Hash(readKey) != box.ReadKeyHash)
+                    return (401, Json(new { error = "bad read key" }), "application/json");
+                var messages = box.Messages
+                    .Select(m => new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), data = Convert.ToBase64String(m) })
+                    .ToList();
+                box.Messages.Clear();
+                return (200, Json(new { messages }), "application/json");
+            }
+
+            if (method == "POST" && parts.Length == 4 && parts[3] == "heartbeat")
+            {
+                if (readKey is null || Hash(readKey) != box.ReadKeyHash)
+                    return (401, Json(new { error = "bad read key" }), "application/json");
+                box.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                return (204, Array.Empty<byte>(), "application/json");
+            }
+
+            if (method == "GET" && parts.Length == 4 && parts[3] == "status")
+            {
+                var online = box.LastSeen > 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - box.LastSeen <= 120;
+                return (200, Json(new { online, last_seen = box.LastSeen }), "application/json");
+            }
+        }
+        return (404, Json(new { error = "not found" }), "application/json");
+    }
+
+    private static string Hash(string hexKey)
+    {
+        var key = Convert.FromHexString(hexKey);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(key)).ToLowerInvariant();
+    }
+
+    private static byte[] Json(object o) => JsonSerializer.SerializeToUtf8Bytes(o);
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _listener.Stop();
+        _cts.Dispose();
+    }
+}

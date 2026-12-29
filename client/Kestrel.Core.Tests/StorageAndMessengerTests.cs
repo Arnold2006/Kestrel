@@ -1,0 +1,273 @@
+using Kestrel.Core.Crypto;
+using Kestrel.Core.Net;
+using Kestrel.Core.Storage;
+using Xunit;
+
+namespace Kestrel.Core.Tests;
+
+public class VaultTests
+{
+    private static Vault NewVault(string path, byte[] key) =>
+        new(path);
+
+    [Fact]
+    public void CreateUnlockSaveAndRead()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            var vault = new Vault(path);
+            vault.Create("correct horse", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"hello\":\"world\"}");
+            vault.Lock();
+            Assert.True(vault.Exists);
+
+            var vault2 = new Vault(path);
+            vault2.Unlock("correct horse");
+            Assert.Equal("{\"hello\":\"world\"}", vault2.ReadStoreJson());
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void WrongPassphraseFails()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            var vault = new Vault(path);
+            vault.Create("right pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"a\":1}");
+            var vault2 = new Vault(path);
+            var e = Assert.Throws<VaultException>(() => vault2.Unlock("wrong pass"));
+            Assert.Contains("Wrong passphrase", e.Message);
+            Assert.Throws<VaultException>(() => vault2.ReadStoreJson());
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void TamperedFileFails()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            var vault = new Vault(path);
+            vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"secret\":\"message\"}");
+            vault.Lock();
+
+            // Flip one byte in the cipher field.
+            var json = File.ReadAllText(path);
+            var header = System.Text.Json.JsonSerializer.Deserialize<VaultFile>(json)!;
+            var blob = Convert.FromBase64String(header.Cipher);
+            blob[^1] ^= 0x01;
+            header.Cipher = Convert.ToBase64String(blob);
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
+
+            var vault2 = new Vault(path);
+            Assert.Throws<VaultException>(() => vault2.Unlock("pass"));
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void FileIsNotPlaintext()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            var vault = new Vault(path);
+            vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"secret\":\"topsecretmessage\"}");
+            var text = File.ReadAllText(path);
+            Assert.DoesNotContain("topsecretmessage", text);
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void ChangedDpapiKeyFails()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            var vault = new Vault(path);
+            vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"x\":1}");
+            vault.Lock();
+
+            // Replace the DPAPI-wrapped key with another user's random key.
+            var header = System.Text.Json.JsonSerializer.Deserialize<VaultFile>(File.ReadAllText(path))!;
+            header.DpapiKey = Convert.ToBase64String(Bytes.Random(64));
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
+
+            var vault2 = new Vault(path);
+            var e = Assert.Throws<VaultException>(() => vault2.Unlock("pass"));
+            Assert.Contains("same Windows user", e.Message);
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+}
+
+public class MessengerTests
+{
+    private static (AccountData Account, StoreData Store, Vault Vault, RelayClient Relay) NewUser(string name, string relayUrl)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var vault = new Vault(path);
+        vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+        var account = AccountFactory.NewAccount(name);
+        var store = new StoreData { Account = account };
+        vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(store));
+        return (account, store, vault, new RelayClient(relayUrl));
+    }
+
+    private static Contact AddContact(StoreData store, Invite invite, string name)
+    {
+        var c = new Contact
+        {
+            Name = name,
+            UserId = invite.UserId,
+            MailboxId = invite.MailboxId,
+            SignedPreKey = invite.SignedPreKey,
+            SignedPreKeySig = invite.SignedPreKeySig,
+            SignedPreKeyId = invite.SignedPreKeyId,
+            OneTimePreKey = invite.OneTimePreKey,
+            OneTimePreKeyId = invite.OneTimePreKeyId,
+        };
+        store.Contacts.Add(c);
+        return c;
+    }
+
+    [Fact]
+    public async Task EndToEndConversationThroughRelay()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+
+        var alice = new Messenger(aliceStore, aliceRelay, () => aliceVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(aliceStore)));
+        var bob = new Messenger(bobStore, bobRelay, () => bobVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(bobStore)));
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        // Bob shares his invite code with Alice outside the app.
+        var bobInvite = Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode());
+        var bobInAlice = AddContact(aliceStore, bobInvite, "Bob");
+
+        // Alice sends the first message. This starts X3DH.
+        await alice.SendTextAsync(bobInAlice, "Hello Bob");
+
+        var aliceInBob = AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        var received = await bob.ReceiveAsync();
+        Assert.Single(received);
+        Assert.Equal("Hello Bob", received[0].Message.Text);
+        Assert.Equal(aliceInBob.Id, received[0].Contact.Id);
+
+        // Bob replies twice.
+        await bob.SendTextAsync(aliceInBob, "Hi Alice");
+        await bob.SendTextAsync(aliceInBob, "How are you?");
+        var aliceReceived = await alice.ReceiveAsync();
+        Assert.Equal(2, aliceReceived.Count);
+        Assert.Equal("Hi Alice", aliceReceived[0].Message.Text);
+        Assert.Equal("How are you?", aliceReceived[1].Message.Text);
+
+        // Alice sends again, now on an established ratchet session.
+        await alice.SendTextAsync(bobInAlice, "Good, thanks");
+        var bobReceived = await bob.ReceiveAsync();
+        Assert.Single(bobReceived);
+        Assert.Equal("Good, thanks", bobReceived[0].Message.Text);
+
+        // The relay stored only opaque packets: no plaintext anywhere.
+        foreach (var packet in relay.Deposited)
+        {
+            var text = System.Text.Encoding.UTF8.GetString(packet);
+            Assert.DoesNotContain("Hello Bob", text);
+            Assert.DoesNotContain("Hi Alice", text);
+            Assert.DoesNotContain("Good, thanks", text);
+        }
+        // History is saved in both stores.
+        Assert.Equal(4, aliceStore.Contacts[0].Messages.Count);
+        Assert.Equal(4, bobStore.Contacts[0].Messages.Count);
+    }
+
+    [Fact]
+    public async Task UnknownSenderPacketIsDropped()
+    {
+        using var relay = new FakeRelay();
+        var (_, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = new Messenger(aliceStore, aliceRelay, () => aliceVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(aliceStore)));
+        var bob = new Messenger(bobStore, bobRelay, () => bobVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(bobStore)));
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        // Alice sends a prekey message to Bob, but Bob has not added Alice.
+        var bobInAlice = AddContact(aliceStore, Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode()), "Bob");
+        await alice.SendTextAsync(bobInAlice, "from stranger");
+        var received = await bob.ReceiveAsync();
+        Assert.Empty(received);
+    }
+
+    [Fact]
+    public async Task HeartbeatMakesOwnerOnline()
+    {
+        using var relay = new FakeRelay();
+        var (_, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        var alice = new Messenger(aliceStore, aliceRelay, () => aliceVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(aliceStore)));
+        await alice.EnsureMailboxAsync();
+        var bobInAlice = AddContact(aliceStore, Invite.Parse(AccountFactory.MakeInvite(AccountFactory.NewAccount("Bob")).ToCode()), "Bob");
+
+        // Bob's mailbox does not exist on the relay, so status is unknown.
+        Assert.Null(await alice.IsOnlineAsync(bobInAlice));
+
+        // Alice's own mailbox is online after a heartbeat.
+        await alice.HeartbeatAsync();
+        await Assert.ThrowsAsync<RelayException>(() => aliceRelay.FetchAsync(aliceStore.Account!.MailboxId, new string('0', 64)));
+        var (online, lastSeen) = await aliceRelay.StatusAsync(aliceStore.Account!.MailboxId);
+        Assert.True(online);
+        Assert.NotNull(lastSeen);
+    }
+
+    [Fact]
+    public void HeartbeatDelayHasJitter()
+    {
+        var rng = new Random(1234);
+        var min = TimeSpan.MaxValue;
+        var max = TimeSpan.MinValue;
+        for (int i = 0; i < 200; i++)
+        {
+            var d = HeartbeatSchedule.NextDelay(rng);
+            Assert.InRange(d.TotalSeconds, 60 * 0.85, 60 * 1.15);
+            if (d < min) min = d;
+            if (d > max) max = d;
+        }
+        Assert.True(max - min > TimeSpan.FromSeconds(10));
+    }
+}

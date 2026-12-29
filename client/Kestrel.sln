@@ -1,0 +1,34 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Kestrel.Core", "Kestrel.Core\Kestrel.Core.csproj", "{F9C685D5-1853-4C3D-B1D2-E88E92D75281}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Kestrel.App", "Kestrel.App\Kestrel.App.csproj", "{396B450B-C355-491C-B142-DB4001E9F41C}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Kestrel.Core.Tests", "Kestrel.Core.Tests\Kestrel.Core.Tests.csproj", "{C77C65E9-915B-406B-949A-CEE361F8D05C}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{F9C685D5-1853-4C3D-B1D2-E88E92D75281}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F9C685D5-1853-4C3D-B1D2-E88E92D75281}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F9C685D5-1853-4C3D-B1D2-E88E92D75281}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F9C685D5-1853-4C3D-B1D2-E88E92D75281}.Release|Any CPU.Build.0 = Release|Any CPU
+		{396B450B-C355-491C-B142-DB4001E9F41C}.Debug|Any CPU.ActiveCfg = Debug|x64
+		{396B450B-C355-491C-B142-DB4001E9F41C}.Debug|Any CPU.Build.0 = Debug|x64
+		{396B450B-C355-491C-B142-DB4001E9F41C}.Release|Any CPU.ActiveCfg = Release|x64
+		{396B450B-C355-491C-B142-DB4001E9F41C}.Release|Any CPU.Build.0 = Release|x64
+		{C77C65E9-915B-406B-949A-CEE361F8D05C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C77C65E9-915B-406B-949A-CEE361F8D05C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C77C65E9-915B-406B-949A-CEE361F8D05C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C77C65E9-915B-406B-949A-CEE361F8D05C}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
