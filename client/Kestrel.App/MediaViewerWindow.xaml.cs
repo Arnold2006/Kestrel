@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
-using System.Windows.Input;
+using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
 using Kestrel.Core.Storage;
 using LibVLCSharp.Shared;
@@ -33,6 +33,10 @@ public partial class MediaViewerWindow : Window
     private bool _closing;
     private bool _settingSlider;
     private bool _dragging;
+    private bool _needsRestart;
+    private long? _pendingSeekMs;
+    private long? _seekTargetMs;
+    private DateTime _seekDeadline;
 
     public MediaViewerWindow(MediaStore media, ChatMessage message)
     {
@@ -42,6 +46,14 @@ public partial class MediaViewerWindow : Window
         _message = message;
         var kindText = message.Kind == "video" ? "Video" : "Image";
         Title = $"{kindText} - {message.FileName} - Kestrel";
+        // Drag events are reliable even when the mouse leaves the window.
+        PositionSlider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => _dragging = true));
+        PositionSlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) =>
+        {
+            _dragging = false;
+            if (_lengthMs > 0 && _mediaPlayer is not null)
+                Seek((long)Math.Round(PositionSlider.Value * 1000.0));
+        }));
         Loaded += (_, _) => OpenMedia();
     }
 
@@ -99,7 +111,9 @@ public partial class MediaViewerWindow : Window
                 if (_closing) return;
                 _playing = true;
                 _ended = false;
+                _needsRestart = false;
                 PlayPauseButton.Content = "Pause";
+                if (_pendingSeekMs is long pending) UpdateTimeText(pending);
             });
             _mediaPlayer.Paused += (_, _) => OnPlayerThread(() =>
             {
@@ -117,21 +131,26 @@ public partial class MediaViewerWindow : Window
                     PositionSlider.Maximum = Math.Max(1, _lengthMs / 1000.0);
                     _settingSlider = false;
                 }
-                UpdateTimeText();
+                // A chosen position must stay on screen while the restarted
+                // video is still at 0:00 and the seek is about to run.
+                if (_pendingSeekMs is long pending) UpdateTimeText(pending);
+                else if (!_dragging) UpdateTimeText();
             });
             _mediaPlayer.EndReached += (_, _) => OnPlayerThread(() =>
             {
                 if (_closing) return;
                 _playing = false;
                 _ended = true;
+                _needsRestart = true;
+                _pendingSeekMs = null;
                 PlayPauseButton.Content = "Play";
-                if (_lengthMs > 0)
+                // If the user is dragging at this moment, keep their position.
+                // The release then seeks from the ended state.
+                if (!_dragging)
                 {
-                    _settingSlider = true;
-                    PositionSlider.Value = PositionSlider.Maximum;
-                    _settingSlider = false;
+                    if (_lengthMs > 0) SetSliderValue(_lengthMs);
+                    TimeText.Text = $"{Format(_lengthMs)} / {Format(_lengthMs)}";
                 }
-                TimeText.Text = $"{Format(_lengthMs)} / {Format(_lengthMs)}";
             });
             _mediaPlayer.EncounteredError += (_, _) => OnPlayerThread(() =>
             {
@@ -175,6 +194,32 @@ public partial class MediaViewerWindow : Window
         if (_closing || _mediaPlayer is null || _dragging) return;
         try
         {
+            // A seek was held until the video starts again after the end.
+            if (_playing && _pendingSeekMs is long pending && _lengthMs > 0)
+            {
+                _pendingSeekMs = null;
+                ApplySeek(pending);
+                return;
+            }
+            // A position chosen at the end waits for Play. Keep it on screen.
+            if (!_playing && _pendingSeekMs is long waiting)
+            {
+                UpdateTimeText(waiting);
+                return;
+            }
+            // While a seek is in flight, keep the slider at the chosen place.
+            if (_seekTargetMs is long target && DateTime.UtcNow < _seekDeadline)
+            {
+                var current = _mediaPlayer.Time;
+                if (current < 0 || Math.Abs(current - target) > 1500)
+                {
+                    UpdateTimeText(target);
+                    return;
+                }
+                _seekTargetMs = null;
+            }
+            _seekTargetMs = null;
+
             var pos = _mediaPlayer.Time;
             var length = _mediaPlayer.Length;
             if (length > 0 && _lengthMs != length)
@@ -184,13 +229,20 @@ public partial class MediaViewerWindow : Window
                 PositionSlider.Maximum = Math.Max(1, _lengthMs / 1000.0);
                 _settingSlider = false;
             }
-            if (_lengthMs > 0 && pos >= 0 && !_ended)
+            if (_ended)
             {
-                _settingSlider = true;
-                PositionSlider.Value = Math.Clamp(pos / 1000.0, PositionSlider.Minimum, PositionSlider.Maximum);
-                _settingSlider = false;
+                UpdateTimeText(_lengthMs);
+                return;
             }
-            UpdateTimeText(pos);
+            if (_playing && _lengthMs > 0 && pos >= 0)
+            {
+                SetSliderValue(pos);
+                UpdateTimeText(pos);
+            }
+            else if (!_playing)
+            {
+                UpdateTimeText(pos);
+            }
         }
         catch
         {
@@ -207,10 +259,13 @@ public partial class MediaViewerWindow : Window
             {
                 _mediaPlayer.SetPause(true);
             }
-            else if (_ended)
+            else if (_needsRestart)
             {
+                // LibVLC needs the media again after EndReached. The timer applies
+                // a slider position chosen while the video was at the end.
                 _ended = false;
-                // LibVLC needs the media again to replay after EndReached.
+                _needsRestart = false;
+                if (_pendingSeekMs is long chosen) UpdateTimeText(chosen);
                 if (_videoMedia is not null) _mediaPlayer.Play(_videoMedia);
             }
             else
@@ -224,28 +279,49 @@ public partial class MediaViewerWindow : Window
         }
     }
 
+    private void SetSliderValue(long ms)
+    {
+        _settingSlider = true;
+        PositionSlider.Value = Math.Clamp(ms / 1000.0, PositionSlider.Minimum, PositionSlider.Maximum);
+        _settingSlider = false;
+    }
+
+    /// <summary>Seek to a position in milliseconds. If the video has ended,
+    /// remember the position and apply it when Play starts the video again.</summary>
+    private void Seek(long ms)
+    {
+        if (_mediaPlayer is null || _lengthMs <= 0) return;
+        var target = Math.Clamp(ms, 0, Math.Max(0, _lengthMs - 250));
+        SetSliderValue(target);
+        UpdateTimeText(target);
+        if (_ended || _needsRestart)
+        {
+            _ended = false;
+            _pendingSeekMs = target;
+            _seekTargetMs = null;
+            return;
+        }
+        ApplySeek(target);
+    }
+
+    private void ApplySeek(long target)
+    {
+        if (_mediaPlayer is null) return;
+        _seekTargetMs = target;
+        // Hold the chosen position until the player reports a nearby time.
+        // The limit only recovers if the player never accepts the seek.
+        _seekDeadline = DateTime.UtcNow.AddMilliseconds(2500);
+        try { _mediaPlayer.Time = target; }
+        catch { /* the player is not ready */ }
+    }
+
     private void PositionSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_settingSlider || _dragging || _lengthMs <= 0 || _mediaPlayer is null) return;
-        try { _mediaPlayer.Time = (long)Math.Round(e.NewValue * 1000.0); }
-        catch { /* the player is not ready */ }
-        UpdateTimeText((long)Math.Round(e.NewValue * 1000.0));
-    }
-
-    private void PositionSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        _dragging = true;
-    }
-
-    private void PositionSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
-    {
-        if (_lengthMs > 0 && _mediaPlayer is not null)
-        {
-            try { _mediaPlayer.Time = (long)Math.Round(PositionSlider.Value * 1000.0); }
-            catch { /* the player is not ready */ }
-        }
-        _dragging = false;
-        UpdateTimeText();
+        if (_settingSlider) return;
+        var ms = (long)Math.Round(e.NewValue * 1000.0);
+        UpdateTimeText(ms);
+        if (_dragging || _lengthMs <= 0 || _mediaPlayer is null) return;
+        Seek(ms);
     }
 
     private void UpdateTimeText(long? positionMs = null)

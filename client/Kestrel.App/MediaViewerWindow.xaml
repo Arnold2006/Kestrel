@@ -41,9 +41,7 @@
                         Style="{StaticResource PrimaryButton}" Padding="12,7" Click="PlayPauseButton_Click"/>
                 <Slider x:Name="PositionSlider" Grid.Column="1" Minimum="0" Maximum="1" Margin="14,0"
                         VerticalAlignment="Center" IsMoveToPointEnabled="True"
-                        ValueChanged="PositionSlider_ValueChanged"
-                        PreviewMouseLeftButtonDown="PositionSlider_PreviewMouseLeftButtonDown"
-                        PreviewMouseLeftButtonUp="PositionSlider_PreviewMouseLeftButtonUp"/>
+                        ValueChanged="PositionSlider_ValueChanged"/>
                 <TextBlock x:Name="TimeText" Grid.Column="2" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"
                            MinWidth="96" FontSize="12" TextAlignment="Right" Text="0:00 / 0:00"/>
             </Grid>
