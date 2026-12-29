@@ -37,6 +37,7 @@ public partial class MediaViewerWindow : Window
     public MediaViewerWindow(MediaStore media, ChatMessage message)
     {
         InitializeComponent();
+        Theme.UseDarkTitleBar(this);
         _media = media;
         _message = message;
         var kindText = message.Kind == "video" ? "Video" : "Image";

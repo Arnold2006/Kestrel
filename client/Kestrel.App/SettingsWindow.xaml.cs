@@ -10,6 +10,7 @@ public partial class SettingsWindow : Window
     public SettingsWindow(AppSettings current)
     {
         InitializeComponent();
+        Theme.UseDarkTitleBar(this);
         RelayBox.Text = current.RelayUrl;
         Result = current;
     }

@@ -245,4 +245,26 @@ public class MediaMessengerTests
         Assert.Empty(relay.Deposited);
         Assert.Empty(alice.Store.Contacts[0].Messages);
     }
+
+    [Fact]
+    public void DeleteMediaRemovesTheSealedFile()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MediaStore(dir, new string('a', 64));
+            var id = new string('b', 32);
+            store.Save(id, new byte[] { 1, 2, 3, 4 });
+            Assert.True(store.Exists(id));
+            store.Delete(id);
+            Assert.False(store.Exists(id));
+            Assert.Throws<MediaStoreException>(() => store.Read(id));
+            // Deleting a missing file is safe.
+            store.Delete(id);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }

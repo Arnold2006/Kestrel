@@ -160,6 +160,13 @@ public sealed class MediaStore
         }
     }
 
+    /// <summary>Delete the sealed media file from the user folder. A missing file is not an error.</summary>
+    public void Delete(string mediaId)
+    {
+        var path = PathFor(mediaId);
+        if (File.Exists(path)) File.Delete(path);
+    }
+
     public byte[] Read(string mediaId)
     {
         var path = PathFor(mediaId);

@@ -40,10 +40,11 @@ public sealed class MessageItem
 
 public partial class MainWindow : Window
 {
-    private static readonly Brush MineBrush = new SolidColorBrush(Color.FromRgb(0x2B, 0x6C, 0xB0));
-    private static readonly Brush TheirBrush = new SolidColorBrush(Color.FromRgb(0xE8, 0xE8, 0xE8));
-    private static readonly Brush MineTimeBrush = new SolidColorBrush(Color.FromRgb(0xD6, 0xE4, 0xF0));
-    private static readonly Brush TheirTimeBrush = new SolidColorBrush(Color.FromRgb(0x77, 0x77, 0x77));
+    private static readonly Brush MineBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x62, 0xE8));
+    private static readonly Brush TheirBrush = new SolidColorBrush(Color.FromRgb(0x1C, 0x22, 0x30));
+    private static readonly Brush MineTimeBrush = new SolidColorBrush(Color.FromRgb(0xC5, 0xD3, 0xFF));
+    private static readonly Brush TheirTimeBrush = new SolidColorBrush(Color.FromRgb(0x8E, 0x99, 0xAD));
+    private static readonly Brush TheirTextBrush = new SolidColorBrush(Color.FromRgb(0xEE, 0xF2, 0xF8));
 
     private string _rootDataDir = "";
     private string _dataDir = "";
@@ -66,13 +67,14 @@ public partial class MainWindow : Window
     private TorRunner? _tor;
     private TorState _torState = TorState.Disconnected;
     private bool _closing;
-    private static readonly Brush TorOnBrush = new SolidColorBrush(Color.FromRgb(0x2E, 0x9E, 0x44));
-    private static readonly Brush TorWaitBrush = new SolidColorBrush(Color.FromRgb(0xAA, 0xAA, 0xAA));
-    private static readonly Brush TorOffBrush = new SolidColorBrush(Color.FromRgb(0xC0, 0x39, 0x2B));
+    private static readonly Brush TorOnBrush = new SolidColorBrush(Color.FromRgb(0x4A, 0xDE, 0x80));
+    private static readonly Brush TorWaitBrush = new SolidColorBrush(Color.FromRgb(0x8E, 0x99, 0xAD));
+    private static readonly Brush TorOffBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x6B, 0x6B));
 
     public MainWindow()
     {
         InitializeComponent();
+        Theme.UseDarkTitleBar(this);
         ContactsList.ItemsSource = _contacts;
         Loaded += MainWindow_Loaded;
         Closed += (_, _) => StopSession();
@@ -529,7 +531,7 @@ public partial class MainWindow : Window
                         TimeText = time,
                         Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                         Background = m.FromMe ? MineBrush : TheirBrush,
-                        Foreground = m.FromMe ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+                        Foreground = m.FromMe ? Brushes.White : TheirTextBrush,
                         TimeForeground = m.FromMe ? MineTimeBrush : TheirTimeBrush,
                         TextVisibility = Visibility.Collapsed,
                         MediaVisibility = Visibility.Visible,
@@ -548,7 +550,7 @@ public partial class MainWindow : Window
                         TimeText = time,
                         Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                         Background = m.FromMe ? MineBrush : TheirBrush,
-                        Foreground = m.FromMe ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+                        Foreground = m.FromMe ? Brushes.White : TheirTextBrush,
                         TimeForeground = m.FromMe ? MineTimeBrush : TheirTimeBrush,
                     });
                 }
@@ -595,6 +597,72 @@ public partial class MainWindow : Window
         if (msg is null) return;
         var win = new MediaViewerWindow(_mediaStore, msg) { Owner = this };
         win.ShowDialog();
+    }
+
+    private async void MediaSave_Click(object sender, RoutedEventArgs e)
+    {
+        if (_mediaStore is null) return;
+        if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
+        if (_selected is null) return;
+        var msg = _selected.Messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
+        if (msg is null) return;
+        var kindText = msg.Kind == "video" ? "video" : "image";
+        var fileName = MediaTypes.CleanFileName(msg.FileName);
+        var ext = Path.GetExtension(fileName);
+        var filter = ext.Length > 1
+            ? $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]}|*{ext}|All files|*.*"
+            : "All files|*.*";
+        var dlg = new SaveFileDialog
+        {
+            Title = "Save " + kindText,
+            Filter = filter,
+            FileName = fileName,
+            DefaultExt = ext.TrimStart('.'),
+            AddExtension = true,
+            OverwritePrompt = true,
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            var media = _mediaStore;
+            var bytes = await Task.Run(() => media.Read(mediaId));
+            await File.WriteAllBytesAsync(dlg.FileName, bytes);
+            StatusText.Text = $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]} saved: {Path.GetFileName(dlg.FileName)}";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]} not saved: {ex.Message}";
+        }
+    }
+
+    private void MediaDelete_Click(object sender, RoutedEventArgs e)
+    {
+        if (_mediaStore is null || _store is null || _selected is null) return;
+        if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
+        var contact = _selected;
+        var msg = contact.Messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
+        if (msg is null) return;
+        var kindText = msg.Kind == "video" ? "video" : "image";
+        var answer = MessageBox.Show(
+            $"Delete this {kindText} from Kestrel?\nThe message and the sealed file are removed from your user folder.",
+            "Kestrel", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return;
+        try
+        {
+            contact.Messages.Remove(msg);
+            // Keep the sealed file if another message still points to the same media.
+            var stillUsed = _store.Contacts.Any(c => c.Messages.Any(m => m.IsMedia && m.MediaId == mediaId));
+            if (!stillUsed) _mediaStore.Delete(mediaId);
+            SaveStore();
+            _previewCache.Remove(mediaId);
+            RefreshMessages();
+            UpdateComposerState();
+            StatusText.Text = $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]} deleted.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]} not deleted: {ex.Message}";
+        }
     }
 
     private void MessageBox_KeyDown(object sender, KeyEventArgs e)

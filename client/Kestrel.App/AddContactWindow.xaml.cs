@@ -11,6 +11,7 @@ public partial class AddContactWindow : Window
     public AddContactWindow()
     {
         InitializeComponent();
+        Theme.UseDarkTitleBar(this);
         Loaded += (_, _) => CodeBox.Focus();
     }
 

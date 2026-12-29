@@ -4,10 +4,10 @@
         Title="My invite code" Height="560" Width="480" MinHeight="460" MinWidth="420"
         Background="{StaticResource WindowBackground}"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResize">
-    <Border Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="24" Margin="16">
+    <Border Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="18" Padding="28" Margin="16">
         <DockPanel>
             <StackPanel DockPanel.Dock="Top">
-                <TextBlock Text="Your invite code" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                <TextBlock Text="Your invite code" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
                 <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,12"
                            Text="Give this code to a friend in another way (for example in person or by another app). Your friend pastes it in Kestrel to add you."/>
             </StackPanel>

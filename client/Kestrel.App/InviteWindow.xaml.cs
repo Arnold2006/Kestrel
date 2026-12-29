@@ -12,6 +12,7 @@ public partial class InviteWindow : Window
     public InviteWindow(string code, string name)
     {
         InitializeComponent();
+        Theme.UseDarkTitleBar(this);
         _code = code;
         Title = "My invite code - " + name;
         CodeBox.Text = code;

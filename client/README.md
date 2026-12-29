@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.8.0-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.0-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.8.0-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.0-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -143,6 +143,15 @@ The app needs an internet connection.
     such as MP4 (H.264/H.265/AAC), WebM (VP8/VP9/Opus), MKV, MOV, AVI and
     WMV play without extra Windows codec packs.
   - Nothing is written to the Windows temp folder.
+- Save and delete media: each image or video message has a **Save** button
+  and a **Delete** button. Save asks where to put a copy. Kestrel decrypts
+  the sealed file and writes the original bytes to the place you pick.
+  Delete asks first, then removes the message from the chat and deletes the
+  sealed `.kmedia` file from your user folder. The other person keeps
+  their own copy.
+- Black theme: all Kestrel windows use a dark theme with a dark title bar.
+  The theme has dark panels, rounded cards and buttons, dark input fields
+  and thin dark scroll bars.
 - Heartbeat: about every 60 seconds, with ±15% jitter, while the app
   is unlocked and a relay is set.
 
@@ -166,6 +175,8 @@ The app needs an internet connection.
   images and videos are sent in chunks below the relay packet limit,
   the receiver gets the same bytes, the vault keeps only message
   details, and bad media input is rejected.
+- Media delete: deleting a sealed media file removes it from the user
+  folder, and deleting it again is safe.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
 - Users: the user folder is `<base>\<username>`; two users log in with
