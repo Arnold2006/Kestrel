@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.4.0"
+  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.6.0"
            UpgradeCode="7E0C2F5A-6B1D-4C8E-9F3A-2D5B8C1E4A70"
            Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
     <SummaryInformation Description="Kestrel private messenger" />
@@ -34,13 +34,13 @@
           <Publish Event="SpawnDialog" Value="CancelDlg" />
         </Control>
 
-        <Control Id="Description" Type="Text" X="25" Y="21" Width="320" Height="17" Transparent="yes" NoPrefix="yes" Text="Where should Kestrel keep encrypted data for all users?" />
+        <Control Id="Description" Type="Text" X="25" Y="21" Width="320" Height="17" Transparent="yes" NoPrefix="yes" Text="Where should Kestrel keep the user data?" />
         <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="Data Folder" />
         <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
         <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
 
-        <Control Id="FolderLabel" Type="Text" X="20" Y="60" Width="320" Height="42" NoPrefix="yes" Text="Kestrel keeps encrypted data in this folder. Each Windows user gets a private folder inside it. You can change it in Kestrel later." />
+        <Control Id="FolderLabel" Type="Text" X="20" Y="60" Width="320" Height="42" NoPrefix="yes" Text="Kestrel makes one folder for each user inside this folder. You create a user or log in to an existing user in Kestrel." />
         <Control Id="Folder" Type="PathEdit" X="20" Y="112" Width="320" Height="18" Property="WIXUI_DATADIR" Indirect="yes" />
         <Control Id="ChangeFolder" Type="PushButton" X="20" Y="136" Width="56" Height="17" Text="Change..." />
       </Dialog>
@@ -142,10 +142,10 @@
     </DirectoryRef>
   </Fragment>
 
-  <!-- The data base folder chosen in the wizard. The app reads DataDir from the
-       registry and makes one private subfolder per Windows user inside it.
-       Authenticated Users get Modify on this folder so every user can make
-       their own subfolder. -->
+  <!-- The base data folder chosen in the wizard. The app reads DataDir from the
+       registry and makes one subfolder per Kestrel username inside it.
+       Authenticated Users get Modify on this folder so Kestrel users can be
+       made from any Windows login on this computer. -->
   <Fragment>
     <DirectoryRef Id="DATADIR">
       <Component Id="DataFolder" Guid="C3D4E5F6-3333-4444-8555-B66677778888">

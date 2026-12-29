@@ -103,7 +103,7 @@ public class VaultTests
     }
 
     [Fact]
-    public void ChangedDpapiKeyFails()
+    public void NewVaultDoesNotUseWindowsDpapi()
     {
         var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
         try
@@ -113,20 +113,110 @@ public class VaultTests
             vault.SaveStoreJson("{\"x\":1}");
             vault.Lock();
 
-            // Replace the DPAPI-wrapped key with another user's random key.
             var header = System.Text.Json.JsonSerializer.Deserialize<VaultFile>(File.ReadAllText(path))!;
-            header.DpapiKey = Convert.ToBase64String(Bytes.Random(64));
-            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
+            Assert.Equal(2, header.Version);
+            Assert.Equal("", header.DpapiKey);
 
             var vault2 = new Vault(path);
-            var e = Assert.Throws<VaultException>(() => vault2.Unlock("pass"));
-            Assert.Contains("same Windows user", e.Message);
+            vault2.Unlock("pass");
+            Assert.Equal("{\"x\":1}", vault2.ReadStoreJson());
         }
         finally
         {
             var dir = Path.GetDirectoryName(path)!;
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
+    }
+
+    [Fact]
+    public void LegacyV1VaultOpensAndUpgradesToPortable()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            CreateLegacyV1Vault(path, "pass", "{\"x\":1}");
+            var vault = new Vault(path);
+            vault.Unlock("pass");
+            Assert.Equal(1, vault.Header.Version);
+            Assert.Equal("{\"x\":1}", vault.ReadStoreJson());
+
+            vault.UpgradeToPortable("pass");
+            Assert.Equal(2, vault.Header.Version);
+            Assert.Equal("", vault.Header.DpapiKey);
+            Assert.Equal("{\"x\":1}", vault.ReadStoreJson());
+
+            var vault2 = new Vault(path);
+            vault2.Unlock("pass");
+            Assert.Equal(2, vault2.Header.Version);
+            Assert.Equal("{\"x\":1}", vault2.ReadStoreJson());
+            Assert.Throws<VaultException>(() => new Vault(path).Unlock("wrong pass"));
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void LegacyV1WithBadDpapiKeyGivesClearMessage()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        try
+        {
+            CreateLegacyV1Vault(path, "pass", "{\"x\":1}");
+            var header = System.Text.Json.JsonSerializer.Deserialize<VaultFile>(File.ReadAllText(path))!;
+            header.DpapiKey = Convert.ToBase64String(Bytes.Random(64));
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
+
+            var e = Assert.Throws<VaultException>(() => new Vault(path).Unlock("pass"));
+            Assert.Contains("old account file", e.Message);
+        }
+        finally
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>Make a version 1 vault with the old Windows DPAPI key.</summary>
+    private static void CreateLegacyV1Vault(string path, string passphrase, string storeJson)
+    {
+        const int memoryKb = 4096, iterations = 1, parallelism = 1;
+        var salt = Bytes.Random(32);
+        var dpapiKey = Bytes.Random(32);
+        var protectedKey = System.Security.Cryptography.ProtectedData.Protect(
+            dpapiKey, salt, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+        var saltB64 = Convert.ToBase64String(salt);
+        var dpapiB64 = Convert.ToBase64String(protectedKey);
+
+        var argon = new Konscious.Security.Cryptography.Argon2id(System.Text.Encoding.UTF8.GetBytes(passphrase))
+        {
+            Salt = salt,
+            MemorySize = memoryKb,
+            Iterations = iterations,
+            DegreeOfParallelism = parallelism,
+        };
+        var passKey = argon.GetBytes(32);
+        var combined = new byte[64];
+        Buffer.BlockCopy(passKey, 0, combined, 0, 32);
+        Buffer.BlockCopy(dpapiKey, 0, combined, 32, 32);
+        var dataKey = Bytes.Hkdf(combined, salt, "KestrelVaultV1", 32);
+        var aad = System.Text.Encoding.UTF8.GetBytes("KestrelVaultV1:" + saltB64 + ":" + dpapiB64);
+        var cipher = SodiumBox.Seal(dataKey, System.Text.Encoding.UTF8.GetBytes(storeJson), aad);
+
+        var header = new VaultFile
+        {
+            Version = 1,
+            MemoryKb = memoryKb,
+            Iterations = iterations,
+            Parallelism = parallelism,
+            Salt = saltB64,
+            DpapiKey = dpapiB64,
+            Cipher = Convert.ToBase64String(cipher),
+        };
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
     }
 }
 

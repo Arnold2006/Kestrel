@@ -6,15 +6,16 @@
         WindowStartupLocation="CenterScreen"
         Closing="Window_Closing">
     <Grid>
-        <!-- Create account -->
+        <!-- Create new user -->
         <Border x:Name="SetupPanel" Background="{StaticResource PanelBackground}"
                 BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1"
                 CornerRadius="8" Padding="32" MaxWidth="460" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed">
             <StackPanel>
                 <TextBlock Text="Kestrel" FontSize="30" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
                 <TextBlock Text="Your private messenger" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,18"/>
+                <TextBlock Text="Create a new user" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,0,0,10"/>
 
-                <TextBlock Text="Your name" Style="{StaticResource FieldLabel}"/>
+                <TextBlock Text="Username" Style="{StaticResource FieldLabel}"/>
                 <TextBox x:Name="NameBox" MaxLength="40"/>
 
                 <TextBlock Text="Passphrase (at least 8 characters)" Style="{StaticResource FieldLabel}"/>
@@ -23,38 +24,36 @@
                 <TextBlock Text="Repeat the passphrase" Style="{StaticResource FieldLabel}"/>
                 <PasswordBox x:Name="PassBox2" MaxLength="128"/>
 
-                <TextBlock Text="Folder for your encrypted data" Style="{StaticResource FieldLabel}"/>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="DataDirBox" Grid.Column="0" MaxLength="240"/>
-                    <Button Grid.Column="1" Content="Change…" Margin="8,0,0,0" Click="DataDirButton_Click"/>
-                </Grid>
-                <TextBlock Text="Your account and messages are sealed in this folder. You can pick another folder on this computer."
-                           TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,4,0,0"/>
+                <TextBlock Text="Kestrel makes a folder with your username in the data folder. Your account and messages are sealed in this folder."
+                           TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,8,0,0"/>
 
                 <TextBlock x:Name="SetupError" Foreground="#C0392B" TextWrapping="Wrap" Margin="0,10,0,0"/>
                 <Button x:Name="CreateButton" Content="Create my account" Style="{StaticResource PrimaryButton}"
-                        Margin="0,16,0,0" Click="CreateButton_Click"/>
-                <TextBlock Text="Your passphrase locks your account on this computer. You need the same Windows user to open it."
-                           TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,14,0,0"/>
+                        Margin="0,14,0,0" Click="CreateButton_Click"/>
+                <Button x:Name="BackToLoginButton" Content="Back to login" Margin="0,10,0,0"
+                        Click="BackToLoginButton_Click"/>
+                <TextBlock Text="Your passphrase locks your account. Keep it safe. Kestrel cannot recover it."
+                           TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,12,0,0"/>
             </StackPanel>
         </Border>
 
-        <!-- Unlock -->
-        <Border x:Name="UnlockPanel" Background="{StaticResource PanelBackground}"
+        <!-- Login -->
+        <Border x:Name="LoginPanel" Background="{StaticResource PanelBackground}"
                 BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1"
                 CornerRadius="8" Padding="32" MaxWidth="420" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed">
             <StackPanel>
-                <TextBlock Text="Welcome back" FontSize="26" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
-                <TextBlock Text="Enter your passphrase to unlock Kestrel." Foreground="{StaticResource TextSecondary}" Margin="0,4,0,18"/>
-                <TextBlock Text="Passphrase" Style="{StaticResource FieldLabel}"/>
+                <TextBlock Text="Kestrel" FontSize="30" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                <TextBlock Text="Your private messenger" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,18"/>
+                <TextBlock Text="Login with your username and passphrase." Foreground="{StaticResource TextSecondary}" Margin="0,0,0,12"/>
+                <TextBlock Text="Username" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="LoginNameBox" MaxLength="40"/>
+                <TextBlock Text="Passphrase (key)" Style="{StaticResource FieldLabel}"/>
                 <PasswordBox x:Name="UnlockBox" MaxLength="128" KeyDown="UnlockBox_KeyDown"/>
                 <TextBlock x:Name="UnlockError" Foreground="#C0392B" TextWrapping="Wrap" Margin="0,10,0,0"/>
-                <Button x:Name="UnlockButton" Content="Unlock" Style="{StaticResource PrimaryButton}"
-                        Margin="0,16,0,0" Click="UnlockButton_Click"/>
+                <Button x:Name="UnlockButton" Content="Login" Style="{StaticResource PrimaryButton}"
+                        Margin="0,14,0,0" Click="UnlockButton_Click"/>
+                <Button x:Name="NewUserButton" Content="Create new user" Margin="0,10,0,0"
+                        Click="NewUserButton_Click"/>
             </StackPanel>
         </Border>
 

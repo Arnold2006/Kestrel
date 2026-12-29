@@ -37,6 +37,7 @@ public partial class MainWindow : Window
     private static readonly Brush MineTimeBrush = new SolidColorBrush(Color.FromRgb(0xD6, 0xE4, 0xF0));
     private static readonly Brush TheirTimeBrush = new SolidColorBrush(Color.FromRgb(0x77, 0x77, 0x77));
 
+    private string _rootDataDir = "";
     private string _dataDir = "";
     private string _vaultPath = "";
     private AppSettings _settings = new();
@@ -69,22 +70,25 @@ public partial class MainWindow : Window
 
     private void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        _dataDir = AppSettings.LoadDataDir(AppSettings.DefaultDataDir(), AppSettings.ReadInstallerDataDir());
-        _vaultPath = Path.Combine(_dataDir, "kestrel.vault");
-        DataDirBox.Text = _dataDir;
-        _settings = AppSettings.Load(_dataDir);
-        var vault = new Vault(_vaultPath);
-        if (vault.Exists)
-        {
-            ShowPanel(UnlockPanel);
-            UnlockBox.Focus();
-        }
-        else
-        {
-            ShowPanel(SetupPanel);
-            NameBox.Focus();
-        }
-        StartTor();
+        _rootDataDir = AppSettings.BaseDataDir(AppSettings.ReadInstallerDataDir());
+        try { Directory.CreateDirectory(_rootDataDir); } catch { /* shown when the user logs in or creates a user */ }
+        ShowPanel(LoginPanel);
+        LoginNameBox.Focus();
+    }
+
+    private void PrepareNewUser()
+    {
+        NameBox.Text = "";
+        PassBox.Password = "";
+        PassBox2.Password = "";
+        SetError(SetupError, "");
+    }
+
+    private void ClearLogin()
+    {
+        LoginNameBox.Text = "";
+        UnlockBox.Password = "";
+        SetError(UnlockError, "");
     }
 
     // ---------- Tor ----------
@@ -102,7 +106,7 @@ public partial class MainWindow : Window
         try
         {
             _tor?.Dispose();
-            _tor = new TorRunner(exe, Path.Combine(AppSettings.DefaultDataDir(), "tor"));
+            _tor = new TorRunner(exe, Path.Combine(_dataDir, "tor"));
             _tor.StateChanged += s => Dispatcher.InvokeAsync(() => OnTorState(s));
             _tor.Progress += p => Dispatcher.InvokeAsync(() =>
             {
@@ -138,13 +142,24 @@ public partial class MainWindow : Window
         }
     }
 
+    private void StopTor()
+    {
+        _tor?.Dispose();
+        _tor = null;
+        _torState = TorState.Disconnected;
+        StopTimersOnly();
+        _relay?.Dispose();
+        _relay = null;
+        _messenger = null;
+    }
+
     private void RetryTorLater()
     {
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            if (!_closing) StartTor();
+            if (!_closing && _store?.Account is not null && _dataDir.Length > 0) StartTor();
         };
         timer.Start();
     }
@@ -172,7 +187,7 @@ public partial class MainWindow : Window
     private void ShowPanel(UIElement panel)
     {
         SetupPanel.Visibility = panel == SetupPanel ? Visibility.Visible : Visibility.Collapsed;
-        UnlockPanel.Visibility = panel == UnlockPanel ? Visibility.Visible : Visibility.Collapsed;
+        LoginPanel.Visibility = panel == LoginPanel ? Visibility.Visible : Visibility.Collapsed;
         MainPanel.Visibility = panel == MainPanel ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -185,39 +200,29 @@ public partial class MainWindow : Window
         var name = NameBox.Text.Trim();
         var pass = PassBox.Password;
         var pass2 = PassBox2.Password;
-        var dataDir = DataDirBox.Text.Trim();
-        if (name.Length == 0) { SetError(SetupError, "Write a name."); return; }
+        if (name.Length == 0) { SetError(SetupError, "Write a username."); return; }
         if (pass.Length < 8) { SetError(SetupError, "The passphrase must be at least 8 characters."); return; }
         if (pass != pass2) { SetError(SetupError, "The two passphrases are not the same."); return; }
-        if (dataDir.Length == 0 || !Path.IsPathFullyQualified(dataDir))
-        {
-            SetError(SetupError, "Write a full folder path, for example C:\\Users\\YourName\\KestrelData.");
-            return;
-        }
-        dataDir = Path.GetFullPath(dataDir);
-        var vaultPath = Path.Combine(dataDir, "kestrel.vault");
 
         CreateButton.IsEnabled = false;
         SetError(SetupError, "");
         try
         {
+            CreatedAccount? created = null;
             await Task.Run(() =>
             {
-                Directory.CreateDirectory(dataDir);
-                var vault = new Vault(vaultPath);
-                var account = AccountFactory.NewAccount(name);
-                var store = new StoreData { Account = account };
-                vault.Create(pass, Bytes.Random(32));
-                vault.SaveStoreJson(JsonSerializer.Serialize(store));
-                AppSettings.SaveDataDir(AppSettings.DefaultDataDir(), dataDir);
-                _vault = vault;
-                _store = store;
+                Directory.CreateDirectory(_rootDataDir);
+                created = AccountStore.CreateAccount(_rootDataDir, name, pass);
             });
-            _dataDir = dataDir;
-            _vaultPath = vaultPath;
+            _dataDir = created!.Account.FolderPath;
+            _vaultPath = Path.Combine(_dataDir, AccountStore.VaultFileName);
+            _vault = created!.Vault;
+            _store = created.Store;
             _settings = AppSettings.Load(_dataDir);
             PassBox.Password = "";
             PassBox2.Password = "";
+            StopTor();
+            StartTor();
             await StartSessionAsync();
         }
         catch (Exception ex)
@@ -230,18 +235,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void DataDirButton_Click(object sender, RoutedEventArgs e)
-    {
-        var dialog = new Microsoft.Win32.OpenFolderDialog
-        {
-            Title = "Choose the folder for your encrypted data",
-            InitialDirectory = Directory.Exists(DataDirBox.Text.Trim()) ? DataDirBox.Text.Trim() : AppSettings.DefaultDataDir(),
-        };
-        if (dialog.ShowDialog(this) == true)
-            DataDirBox.Text = dialog.FolderName;
-    }
-
-    // ---------- Unlock ----------
+    // ---------- Login ----------
 
     private void UnlockBox_KeyDown(object sender, KeyEventArgs e)
     {
@@ -250,23 +244,24 @@ public partial class MainWindow : Window
 
     private async void UnlockButton_Click(object sender, RoutedEventArgs e)
     {
+        var name = LoginNameBox.Text.Trim();
         var pass = UnlockBox.Password;
+        if (name.Length == 0) { SetError(UnlockError, "Write your username."); return; }
         if (pass.Length == 0) { SetError(UnlockError, "Write your passphrase."); return; }
         UnlockButton.IsEnabled = false;
         SetError(UnlockError, "");
         try
         {
-            await Task.Run(() =>
-            {
-                var vault = new Vault(_vaultPath);
-                vault.Unlock(pass);
-                var json = vault.ReadStoreJson();
-                var store = JsonSerializer.Deserialize<StoreData>(json) ?? new StoreData();
-                if (store.Account is null) throw new VaultException("The account file has no account.");
-                _vault = vault;
-                _store = store;
-            });
+            OpenedAccount? opened = null;
+            await Task.Run(() => { opened = AccountStore.Login(_rootDataDir, name, pass); });
+            _dataDir = opened!.Account.FolderPath;
+            _vaultPath = Path.Combine(_dataDir, AccountStore.VaultFileName);
+            _vault = opened!.Vault;
+            _store = opened.Store;
+            _settings = AppSettings.Load(_dataDir);
             UnlockBox.Password = "";
+            StopTor();
+            StartTor();
             await StartSessionAsync();
         }
         catch (VaultException ex)
@@ -275,7 +270,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetError(UnlockError, "Could not open the account: " + ex.Message);
+            SetError(UnlockError, "Could not open the user: " + ex.Message);
         }
         finally
         {
@@ -620,9 +615,24 @@ public partial class MainWindow : Window
         _heartbeatTimer?.Stop();
     }
 
+    private void NewUserButton_Click(object sender, RoutedEventArgs e)
+    {
+        PrepareNewUser();
+        ShowPanel(SetupPanel);
+        NameBox.Focus();
+    }
+
+    private void BackToLoginButton_Click(object sender, RoutedEventArgs e)
+    {
+        ClearLogin();
+        ShowPanel(LoginPanel);
+        LoginNameBox.Focus();
+    }
+
     private void LockButton_Click(object sender, RoutedEventArgs e)
     {
         StopSession();
+        StopTor();
         _contacts.Clear();
         _messages.Clear();
         MessagesList.ItemsSource = null;
@@ -633,15 +643,18 @@ public partial class MainWindow : Window
         InputBox.Text = "";
         _selected = null;
         EmptyHint.Visibility = Visibility.Collapsed;
-        ShowPanel(UnlockPanel);
-        UnlockBox.Focus();
+        _dataDir = "";
+        _vaultPath = "";
+        _settings = new AppSettings();
+        ClearLogin();
+        ShowPanel(LoginPanel);
+        LoginNameBox.Focus();
     }
 
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         _closing = true;
         StopSession();
-        _tor?.Dispose();
-        _tor = null;
+        StopTor();
     }
 }

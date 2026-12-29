@@ -31,20 +31,20 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.4.0-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.6.0-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.4.0-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.6.0-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
    The default is `C:\Program Files\Kestrel`.
 3. On the Data Folder page, choose the base folder where Kestrel keeps
-   encrypted data for all users. The default is `C:\KestrelData`. Click
-   **Change** to pick another folder. The installer writes this path to
+   all user data. The default is `C:\KestrelData`. Click **Change** to
+   pick another folder. The installer writes this path to
    `HKLM\Software\Kestrel` (`DataDir`), creates the folder and lets
    signed-in Windows users write in it.
 4. The installer adds a Start menu shortcut and a desktop shortcut for
@@ -53,47 +53,49 @@ internet.
    version over an old one, the old app files are removed first.
 
 Uninstall removes the app files, shortcuts and registry values only.
-It never removes the files in your encrypted data folder, and it keeps
-the pointer file (`%LOCALAPPDATA%\Kestrel\datadir.txt`), so your
-account stays for the next install.
+It never removes the files in your data folder, so your users stay for
+the next install.
 
-## Multiple Windows users
+## Users and login
 
-Several Windows users can use Kestrel on the same computer at the same
-time. Each user signs in to Windows and starts Kestrel from the Start
-menu or the desktop shortcut.
+Kestrel users belong to the app, not to Windows. The installer sets the
+base data folder once. Each Kestrel user has a folder named after the
+username inside that base folder, for example `C:\KestrelData\Alice`.
 
-- Each Windows user gets a private data folder inside the installer
-  base folder, for example `C:\KestrelData\Ole-1a2b3c4d`. The last 8
-  characters come from the Windows user ID (SID), so two users with the
-  same name get different folders.
-- Each user has a separate vault, settings, contacts and messages.
-- Each user has a separate Tor data folder
-  (`%LOCALAPPDATA%\Kestrel\tor`) and a free local Tor port, so the app
-  copies do not touch each other.
-- A vault can be opened only by the same Windows user and the same
-  passphrase. User A cannot open user B's vault.
-- A vault from version 0.3.0 that sits directly in the installer base
-  folder moves into its owner's private folder on the first start.
-  The move happens only when Windows shows that the vault belongs to
-  the user who starts the app.
+- Every start shows a login screen. Write your username and passphrase
+  (key) and click **Login**.
+- Click **Create new user** to make a new Kestrel user. Write a username,
+  a passphrase (8+ characters) and repeat the passphrase.
+- The app does not show a list of users. The username you type finds
+  the folder `<base>\<username>`.
+- Usernames are not case sensitive. Use only letters, numbers, spaces,
+  dots, dashes and underscores (at most 40 characters).
+- Each Kestrel user has its own vault, settings, contacts, messages and
+  Tor data folder (`<base>\<username>\tor`). Two Kestrel users can run
+  in two app windows at the same time.
+- New vaults use only the passphrase (Argon2id) and are not tied to a
+  Windows user. You can log in with the same username and passphrase
+  from any Windows user that can write in the base folder.
+- A single old vault at the root of the base folder (version 0.5.0 and
+  older) still opens. Log in with its username and passphrase; the app
+  then moves it into `<base>\<username>` and upgrades it to the new
+  portable vault. Old vaults made under another Windows user still need
+  that Windows user for the first unlock.
 
 ## First run
 
-1. Write your name and a passphrase (8+ characters).
-   The folder for your encrypted data is your private folder inside the
-   one you chose in the installer (default `C:\KestrelData`, for
-   example `C:\KestrelData\YourName-1a2b3c4d`). You can still click
-   **Change…** to pick another folder here; the app then remembers
-   that choice in `%LOCALAPPDATA%\Kestrel\datadir.txt`.
-   The vault (`kestrel.vault`) and `settings.json` go in this folder.
+1. Install the app. The installer picks the base data folder.
+2. Start Kestrel. Click **Create new user**.
+   Write your username and a passphrase (8+ characters).
+   The app makes the folder `<base>\<username>` (for example
+   `C:\KestrelData\Alice`) and seals your account there.
    Click **Create my account**.
-2. Open **Settings** and enter your server address (the `.onion` address).
-3. Click **My invite code**. Give the code to a friend in another way.
+3. Open **Settings** and enter your server address (the `.onion` address).
+4. Click **My invite code**. Give the code to a friend in another way.
    The window shows a QR image and the code text.
-4. Your friend clicks **Add contact** and pastes your code.
+5. Your friend clicks **Add contact** and pastes your code.
    Do the same with your friend's code.
-5. Write a message and click **Send**.
+6. Write a message and click **Send**.
 
 The app starts Tor by itself, hidden, with the bundled `tor.exe`. You
 do not install Tor or change a proxy setting. The top bar shows a small
@@ -106,15 +108,14 @@ The app needs an internet connection.
 - Account: one Ed25519 identity key pair. The public key (64 hex
   characters) is the user ID. A random 32-byte mailbox ID and read key
   are made for each account.
-- Local vault: one file, `kestrel.vault`, in the private folder for the
-  current Windows user inside the base folder picked in the installer
-  page (default `C:\KestrelData`) or in a folder later picked in the app.
-  The pointer file `%LOCALAPPDATA%\Kestrel\datadir.txt` remembers the
-  folder picked in the app. Without either, the app uses
+- Local vault: one file, `kestrel.vault`, in `<base>\<username>`. The
+  base folder comes from the installer (default `C:\KestrelData`). If
+  the installer value is missing, the fallback is
   `%LOCALAPPDATA%\Kestrel`.
-  The file key is made from your passphrase (Argon2id) and a random
-  key that Windows DPAPI wraps for your Windows user. Both are needed.
-  The store is sealed with XChaCha20-Poly1305.
+  The file key is made from your passphrase with Argon2id and a random
+  salt through HKDF-SHA256. The store is sealed with XChaCha20-Poly1305.
+  Old version 1 vaults also used a Windows DPAPI key; the app opens them
+  once and upgrades them to version 2.
 - Contacts: an invite code holds the user ID, mailbox ID and the public
   prekeys, signed by the identity key. It never holds the read key.
 - Encryption: X3DH (X25519, signed prekey, one-time prekey) to start a
@@ -122,8 +123,9 @@ The app needs an internet connection.
   the header is bound to it.
 - Tor: the app runs the bundled `tor.exe` as a hidden child process
   with a local SOCKS port, waits for "Bootstrapped 100%", then sends all
-  server traffic through it. `tor.exe` is stopped when the app closes.
-  The Tor data folder is `%LOCALAPPDATA%\Kestrel\tor`.
+  server traffic through it. `tor.exe` is stopped when the app closes
+  or locks. The Tor data folder is `<base>\<username>\tor`, so two
+  Kestrel users can run at the same time.
 - Padding: messages are padded to 256-byte buckets.
 - Heartbeat: about every 60 seconds, with ±15% jitter, while the app
   is unlocked and a relay is set.
@@ -138,15 +140,19 @@ The app needs an internet connection.
   rejected, tampered packet rejected, wrong recipient rejected,
   state unchanged after a failed decrypt.
 - Vault: create/unlock/save, wrong passphrase fails, tampered file
-  fails, changed DPAPI key fails, no plaintext in the file.
+  fails, no plaintext in the file, new vaults have no DPAPI key, old
+  version 1 vaults open and upgrade to the portable version.
 - End to end through a fake relay: X3DH start, replies both ways,
   packets on the relay contain no plaintext.
 - Heartbeat: jitter range, online status after heartbeat.
 - Tor log: reads the bootstrap percent from Tor log lines.
-- Data folder: missing or bad pointer file falls back to the default
-  folder; a picked folder round-trips; two Windows users get different
-  private folders and can open their vaults at the same time; an old
-  0.3.0 vault moves into its owner's folder only.
+- Data folder: the installer base folder is used as it is; a missing
+  or relative installer value falls back to the default folder.
+- Users: the user folder is `<base>\<username>`; two users log in with
+  their own username and passphrase; duplicate names (ignoring case)
+  and bad usernames are rejected; an old root vault moves into the
+  typed username folder after login, but only when the name and
+  passphrase match.
 
 Run `dotnet test` to check them on your computer.
 
