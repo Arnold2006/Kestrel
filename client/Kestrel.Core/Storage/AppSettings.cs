@@ -8,6 +8,10 @@ public sealed class AppSettings
 {
     public string RelayUrl { get; set; } = "";
 
+    /// <summary>True when a server address is set. False when it is empty or only spaces.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRelayUrl => !string.IsNullOrWhiteSpace(RelayUrl);
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,

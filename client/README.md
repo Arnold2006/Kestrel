@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.3-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.4-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.3-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.4-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -90,7 +90,10 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
    The app makes the folder `<base>\<username>` (for example
    `C:\KestrelData\Alice`) and seals your account there.
    Click **Create my account**.
-3. Open **Settings** and enter your server address (the `.onion` address).
+3. Kestrel shows a reminder to add the server address.
+   Click **Open settings** in the reminder (or **Settings** in the top bar
+   later) and enter your server address (the `.onion` address).
+   The reminder shows at each login until you add an address.
 4. Click **My invite code**. Give the code to a friend in another way.
    The window shows a QR image and the code text.
 5. Your friend clicks **Add contact** and pastes your code.

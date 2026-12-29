@@ -8,10 +8,10 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>Kestrel</AssemblyName>
     <RootNamespace>Kestrel.App</RootNamespace>
-    <Version>0.9.3</Version>
-    <FileVersion>0.9.3.0</FileVersion>
-    <InformationalVersion>0.9.3</InformationalVersion>
-    <AssemblyVersion>0.9.3.0</AssemblyVersion>
+    <Version>0.9.4</Version>
+    <FileVersion>0.9.4.0</FileVersion>
+    <InformationalVersion>0.9.4</InformationalVersion>
+    <AssemblyVersion>0.9.4.0</AssemblyVersion>
     <Platforms>x64</Platforms>
     <!-- Only bundle the x64 LibVLC codecs in this x64 installer. -->
     <VlcWindowsX64Enabled>true</VlcWindowsX64Enabled>

@@ -235,6 +235,7 @@ public partial class MainWindow : Window
             StopTor();
             StartTor();
             await StartSessionAsync();
+            await ShowServerAddressReminderAsync();
         }
         catch (Exception ex)
         {
@@ -274,6 +275,7 @@ public partial class MainWindow : Window
             StopTor();
             StartTor();
             await StartSessionAsync();
+            await ShowServerAddressReminderAsync();
         }
         catch (VaultException ex)
         {
@@ -316,7 +318,7 @@ public partial class MainWindow : Window
                 StatusText.Text = _torState == TorState.Failed ? "Tor is off. Kestrel will try again." : "Connecting to Tor…";
             return;
         }
-        if (string.IsNullOrWhiteSpace(_settings.RelayUrl))
+        if (!_settings.HasRelayUrl)
         {
             StatusText.Text = "Connected to Tor. Open Settings and enter your Kestrel server address.";
             return;
@@ -345,7 +347,7 @@ public partial class MainWindow : Window
         _relay?.Dispose();
         _relay = null;
         _messenger = null;
-        if (_store is null || _store.Account is null || string.IsNullOrWhiteSpace(_settings.RelayUrl)) return false;
+        if (_store is null || _store.Account is null || !_settings.HasRelayUrl) return false;
         if (_torState != TorState.Connected || _tor is null) return false;
         try
         {
@@ -915,15 +917,39 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void SettingsButton_Click(object sender, RoutedEventArgs e)
+    private async Task ShowServerAddressReminderAsync()
     {
+        if (_store?.Account is null || _vault is null) return;
+        if (_settings.HasRelayUrl) return;
+        var reminder = new ServerReminderWindow { Owner = this };
+        if (reminder.ShowDialog() != true) return;
+        await OpenSettingsAsync();
+    }
+
+    private async Task OpenSettingsAsync()
+    {
+        if (_store is null || _vault is null) return;
         var win = new SettingsWindow(_settings) { Owner = this };
         if (win.ShowDialog() != true) return;
+        try
+        {
+            win.Result.Save(_dataDir);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Settings not saved: " + ex.Message, "Kestrel",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         _settings = win.Result;
-        _settings.Save(_dataDir);
         StopTimersOnly();
         StatusText.Text = "Settings saved. Connecting…";
         await ResumeWithTorAsync();
+    }
+
+    private async void SettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        await OpenSettingsAsync();
     }
 
     private void StopTimersOnly()

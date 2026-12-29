@@ -30,4 +30,12 @@ public class DataDirTests
         Assert.Equal(AppSettings.DefaultBaseDataDir(), AppSettings.BaseDataDir(""));
         Assert.Equal(AppSettings.DefaultBaseDataDir(), AppSettings.BaseDataDir("relative\\folder"));
     }
+
+    [Fact]
+    public void Relay_url_presence_ignores_empty_or_spaces()
+    {
+        Assert.False(new AppSettings().HasRelayUrl);
+        Assert.False(new AppSettings { RelayUrl = "   " }.HasRelayUrl);
+        Assert.True(new AppSettings { RelayUrl = "http://abcd.onion:8422" }.HasRelayUrl);
+    }
 }

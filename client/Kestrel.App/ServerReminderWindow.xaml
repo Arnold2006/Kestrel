@@ -1,0 +1,20 @@
+<Window x:Class="Kestrel.App.ServerReminderWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Add the server address" Width="480" MinHeight="260" MinWidth="400" SizeToContent="Height"
+        Background="{StaticResource WindowBackground}"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
+    <Border Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="18" Padding="28" Margin="16">
+        <StackPanel>
+            <TextBlock Text="Add the server address" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+            <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,0"
+                       Text="Kestrel does not have a server address yet. You need the address to send and receive messages. Ask the person who gave you Kestrel for the address."/>
+            <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,0"
+                       Text="Click Open settings and enter the address. You will see this reminder at each login until you add the address."/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+                <Button Content="Later" Click="LaterButton_Click"/>
+                <Button Content="Open settings" Margin="8,0,0,0" Style="{StaticResource PrimaryButton}" Click="OpenSettingsButton_Click"/>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>
