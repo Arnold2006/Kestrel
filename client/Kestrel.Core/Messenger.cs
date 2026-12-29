@@ -4,6 +4,13 @@ using Kestrel.Core.Storage;
 
 namespace Kestrel.Core;
 
+/// <summary>Result of one receive call: new messages and contacts added by contact requests.</summary>
+public sealed class ReceiveResult
+{
+    public List<(Contact Contact, ChatMessage Message)> Messages { get; } = new();
+    public List<Contact> AddedContacts { get; } = new();
+}
+
 /// <summary>One prepared outgoing image or video transfer. Send its chunks with
 /// <see cref="Messenger.SendNextMediaChunkAsync"/>. The caller can do other work
 /// (for example send a text message) between chunks.</summary>
@@ -29,11 +36,15 @@ public sealed class OutgoingMedia
 /// </summary>
 public sealed class Messenger
 {
+    private const string ContactRequestType = "contact_request";
     private readonly StoreData _store;
     private readonly RelayClient _relay;
     private readonly Action _save;
     private readonly MediaStore? _media;
     private readonly Dictionary<string, PendingMedia> _pendingMedia = new();
+    private readonly Dictionary<string, int> _requestFailures = new();
+    private readonly Dictionary<string, DateTimeOffset> _requestRetryAfter = new();
+    private readonly Func<DateTimeOffset> _now;
 
     private sealed class PendingMedia
     {
@@ -48,12 +59,14 @@ public sealed class Messenger
         public Dictionary<int, byte[]> Chunks = new();
     }
 
-    public Messenger(StoreData store, RelayClient relay, Action save, MediaStore? media = null)
+    public Messenger(StoreData store, RelayClient relay, Action save, MediaStore? media = null,
+        Func<DateTimeOffset>? clock = null)
     {
         _store = store;
         _relay = relay;
         _save = save;
         _media = media;
+        _now = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
     public AccountData Account => _store.Account ?? throw new InvalidOperationException("No account loaded.");
@@ -75,6 +88,7 @@ public sealed class Messenger
     {
         text = text ?? "";
         if (text.Length == 0) return;
+        await EnsureContactRequestAsync(contact, ct).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var envelope = Protocol.EncodeEnvelope(new ChatEnvelope { Type = "text", Body = text, Timestamp = now });
         await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
@@ -124,6 +138,7 @@ public sealed class Messenger
     {
         if (transfer is null) throw new ArgumentNullException(nameof(transfer));
         if (transfer.SentChunks >= transfer.TotalChunks) return null;
+        await EnsureContactRequestAsync(transfer.Contact, ct).ConfigureAwait(false);
         var index = transfer.SentChunks;
         var offset = index * MediaLimits.ChunkBytes;
         var len = Math.Min(MediaLimits.ChunkBytes, transfer.Data.Length - offset);
@@ -181,48 +196,129 @@ public sealed class Messenger
         }
     }
 
+    /// <summary>
+    /// Send your invite to a new contact in one sealed contact request packet.
+    /// The contact is added automatically when the packet arrives. The request
+    /// does not start or change a chat session. Call it under the send lock.
+    /// Returns true if a packet was sent.
+    /// </summary>
+    public async Task<bool> SendContactRequestAsync(Contact contact, CancellationToken ct = default)
+    {
+        if (contact is null) throw new ArgumentNullException(nameof(contact));
+        if (!contact.ContactRequestPending) return false;
+        // The contact already started a chat with us, so they have our invite.
+        if (contact.Ratchet is not null)
+        {
+            contact.ContactRequestPending = false;
+            _save();
+            return false;
+        }
+
+        var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+        {
+            Type = ContactRequestType,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            Invite = AccountFactory.MakeInvite(Account),
+        });
+        // Use a temporary session. The normal chat session starts with the
+        // first text or media message.
+        var packet = EncryptNewSession(contact, envelope, out _);
+        await _relay.DepositAsync(contact.MailboxId, packet, ct).ConfigureAwait(false);
+
+        contact.ContactRequestPending = false;
+        _save();
+        return true;
+    }
+
+    /// <summary>Send contact requests that are still pending. Returns how many were sent.</summary>
+    public async Task<int> SendPendingContactRequestsAsync(CancellationToken ct = default)
+    {
+        var sent = 0;
+        var now = _now();
+        foreach (var contact in _store.Contacts.ToList())
+        {
+            if (!contact.ContactRequestPending) continue;
+            if (_requestRetryAfter.TryGetValue(contact.Id, out var retryAt) && now < retryAt) continue;
+            try
+            {
+                if (await SendContactRequestAsync(contact, ct).ConfigureAwait(false)) sent++;
+                _requestFailures.Remove(contact.Id);
+                _requestRetryAfter.Remove(contact.Id);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // The network is not ready. Wait longer between tries up to five minutes.
+                var failures = _requestFailures.TryGetValue(contact.Id, out var n) ? n + 1 : 1;
+                _requestFailures[contact.Id] = failures;
+                var seconds = Math.Min(300, 4 * Math.Pow(2, Math.Min(failures - 1, 7)));
+                _requestRetryAfter[contact.Id] = now + TimeSpan.FromSeconds(seconds);
+            }
+        }
+        return sent;
+    }
+
+    private async Task EnsureContactRequestAsync(Contact contact, CancellationToken ct)
+    {
+        if (contact.ContactRequestPending)
+            await SendContactRequestAsync(contact, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Start a new session with a PreKey packet. Returns the packet and the new ratchet state.</summary>
+    private byte[] EncryptNewSession(Contact contact, byte[] envelope, out RatchetState next)
+    {
+        var (x3dh, _) = X3dh.Initiate(
+            Bytes.HexToBytes(Account.EdSecret),
+            Bytes.HexToBytes(Account.UserId),
+            contact.ToInvite());
+        var state = DoubleRatchet.InitInitiator(x3dh, Bytes.HexToBytes(contact.SignedPreKey));
+        var (nextState, ratchetPacket) = DoubleRatchet.Encrypt(state, envelope);
+        next = nextState;
+        return Protocol.BuildPreKeyPacket(x3dh, ratchetPacket);
+    }
+
     private async Task EncryptAndDepositAsync(Contact contact, byte[] envelope, CancellationToken ct)
     {
+        RatchetState next;
         byte[] packet;
         if (contact.Ratchet is null)
         {
-            var (x3dh, _) = X3dh.Initiate(
-                Bytes.HexToBytes(Account.EdSecret),
-                Bytes.HexToBytes(Account.UserId),
-                contact.ToInvite());
-            var state = DoubleRatchet.InitInitiator(x3dh, Bytes.HexToBytes(contact.SignedPreKey));
-            var (next, ratchetPacket) = DoubleRatchet.Encrypt(state, envelope);
-            packet = Protocol.BuildPreKeyPacket(x3dh, ratchetPacket);
-            contact.Ratchet = next;
+            packet = EncryptNewSession(contact, envelope, out next);
         }
         else
         {
-            var (next, ratchetPacket) = DoubleRatchet.Encrypt(contact.Ratchet, envelope);
+            var (nextState, ratchetPacket) = DoubleRatchet.Encrypt(contact.Ratchet, envelope);
+            next = nextState;
             packet = Protocol.BuildMessagePacket(ratchetPacket);
-            contact.Ratchet = next;
         }
 
         await _relay.DepositAsync(contact.MailboxId, packet, ct).ConfigureAwait(false);
+        // Keep the new ratchet state only after the relay has the packet.
+        contact.Ratchet = next;
     }
 
-    /// <summary>Fetch all waiting packets and decrypt them. Returns new messages.</summary>
-    public async Task<List<(Contact Contact, ChatMessage Message)>> ReceiveAsync(CancellationToken ct = default)
+    /// <summary>Fetch all waiting packets and decrypt them. Returns new messages and contacts.</summary>
+    public async Task<ReceiveResult> ReceiveAsync(CancellationToken ct = default)
     {
-        var result = new List<(Contact, ChatMessage)>();
+        var result = new ReceiveResult();
         var packets = await _relay.FetchAsync(Account.MailboxId, Account.ReadKey, ct).ConfigureAwait(false);
         if (packets.Count == 0) return result;
 
         var newPackets = new List<(Contact, ChatMessage)>();
-        bool ratchetChanged = false;
+        var addedContacts = new List<Contact>();
+        bool modified = false;
         foreach (var raw in packets)
         {
             try
             {
                 var parsed = Protocol.Parse(raw);
                 if (parsed.Type == Protocol.TypePreKey)
-                    HandlePreKey(parsed, newPackets, ref ratchetChanged);
+                    HandlePreKey(parsed, newPackets, addedContacts, ref modified);
                 else
-                    HandleMessage(parsed, newPackets, ref ratchetChanged);
+                    HandleMessage(parsed, newPackets, ref modified);
             }
             catch (KestrelCryptoException)
             {
@@ -234,24 +330,25 @@ public sealed class Messenger
             }
         }
 
-        if (ratchetChanged)
+        if (modified)
         {
             foreach (var (contact, msg) in newPackets)
             {
                 contact.Messages.Add(msg);
-                result.Add((contact, msg));
+                result.Messages.Add((contact, msg));
             }
+            result.AddedContacts.AddRange(addedContacts);
             // Save even when only part of a media transfer arrived: the ratchet state changed.
             _save();
         }
         return result;
     }
 
-    private void HandlePreKey(ParsedPacket parsed, List<(Contact, ChatMessage)> output, ref bool ratchetChanged)
+    private void HandlePreKey(ParsedPacket parsed, List<(Contact, ChatMessage)> output,
+        List<Contact> addedContacts, ref bool modified)
     {
         var senderHex = Bytes.BytesToHex(parsed.IdentityPublic!);
         var contact = _store.Contacts.FirstOrDefault(c => c.UserId == senderHex);
-        if (contact is null) return; // Unknown sender. Drop it.
 
         var x3dh = X3dh.Respond(
             Bytes.HexToBytes(Account.EdSecret),
@@ -270,12 +367,30 @@ public sealed class Messenger
             Bytes.HexToBytes(Account.SignedPreKeySecret),
             Bytes.HexToBytes(Account.SignedPreKeyPublic));
         var (next, plain) = DoubleRatchet.Decrypt(state, parsed.RatchetPacket);
+        var envelope = Protocol.DecodeEnvelope(plain);
+
+        if (envelope.Type == ContactRequestType)
+        {
+            // A contact request only carries the sender's invite. It does not
+            // change any chat session.
+            if (contact is null)
+            {
+                var added = ContactFromRequest(envelope, senderHex);
+                if (added is null) return;
+                _store.Contacts.Add(added);
+                addedContacts.Add(added);
+                modified = true;
+            }
+            return;
+        }
+
+        if (contact is null) return; // Unknown sender. Drop it.
         contact.Ratchet = next;
-        ratchetChanged = true;
-        HandleEnvelope(contact, plain, output);
+        modified = true;
+        HandleEnvelope(contact, envelope, output);
     }
 
-    private void HandleMessage(ParsedPacket parsed, List<(Contact, ChatMessage)> output, ref bool ratchetChanged)
+    private void HandleMessage(ParsedPacket parsed, List<(Contact, ChatMessage)> output, ref bool modified)
     {
         Contact? matched = null;
         RatchetState? nextState = null;
@@ -298,13 +413,34 @@ public sealed class Messenger
         }
         if (matched is null || nextState is null || plain is null) return;
         matched.Ratchet = nextState;
-        ratchetChanged = true;
-        HandleEnvelope(matched, plain, output);
+        modified = true;
+        HandleEnvelope(matched, Protocol.DecodeEnvelope(plain), output);
     }
 
-    private void HandleEnvelope(Contact contact, byte[] padded, List<(Contact, ChatMessage)> output)
+    private Contact? ContactFromRequest(ChatEnvelope envelope, string senderHex)
     {
-        var envelope = Protocol.DecodeEnvelope(padded);
+        var invite = envelope.Invite;
+        if (invite is null) return null;
+        try
+        {
+            invite.Validate();
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+        // The invite must belong to the key that signed the packet.
+        if (!string.Equals(invite.UserId, senderHex, StringComparison.OrdinalIgnoreCase)) return null;
+        if (string.Equals(invite.UserId, Account.UserId, StringComparison.OrdinalIgnoreCase)) return null;
+        if (string.Equals(invite.MailboxId, Account.MailboxId, StringComparison.OrdinalIgnoreCase)) return null;
+
+        var contact = Contact.FromInvite(invite);
+        contact.UserId = senderHex;
+        return contact;
+    }
+
+    private void HandleEnvelope(Contact contact, ChatEnvelope envelope, List<(Contact, ChatMessage)> output)
+    {
         if (envelope.Type == "media_chunk")
         {
             HandleMediaChunk(contact, envelope, output);

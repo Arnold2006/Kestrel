@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.2-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.3-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.2-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.3-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -94,7 +94,9 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
 4. Click **My invite code**. Give the code to a friend in another way.
    The window shows a QR image and the code text.
 5. Your friend clicks **Add contact** and pastes your code.
-   Do the same with your friend's code.
+   Kestrel sends your friend's invite to you in a sealed contact request.
+   Your app checks the invite signature and adds your friend to your contacts
+   automatically. You do not need to add your friend's code too.
 6. Write a message and click **Send**.
 
 The app starts Tor by itself, hidden, with the bundled `tor.exe`. You
@@ -118,6 +120,12 @@ The app needs an internet connection.
   once and upgrades them to version 2.
 - Contacts: an invite code holds the user ID, mailbox ID and the public
   prekeys, signed by the identity key. It never holds the read key.
+- Contact request: when you add a contact, Kestrel sends your invite to
+  that contact in one sealed packet. The packet is encrypted to the contact
+  and needs no chat session. If Tor or the server is not ready, Kestrel
+  tries again later. The receiver adds the sender only when the invite has
+  a valid signature and its user ID matches the key that sent the packet.
+  The request does not add a chat message.
 - Encryption: X3DH (X25519, signed prekey, one-time prekey) to start a
   session, then Double Ratchet. Each packet is XChaCha20-Poly1305 and
   the header is bound to it.
@@ -169,6 +177,10 @@ The app needs an internet connection.
   version 1 vaults open and upgrade to the portable version.
 - End to end through a fake relay: X3DH start, replies both ways,
   packets on the relay contain no plaintext.
+- Contact request: adding a contact sends the invite, the receiver adds
+  the sender automatically, and both can then write. Bad invites are
+  dropped. A pending request goes out before text or media and is sent
+  later when the mailbox is ready.
 - Heartbeat: jitter range, online status after heartbeat.
 - Tor log: reads the bootstrap percent from Tor log lines.
 - Media: the encrypted media file is sealed in the user media folder;
@@ -194,6 +206,8 @@ Run `dotnet test` to check them on your computer.
 - The invite carries one prekey bundle. Sharing one invite code with
   many people reuses the one-time prekey. For now, use one invite code
   per contact.
+- Anyone who gets your invite code can add themselves to your contacts.
+  Share the code only with people you trust.
 - The status endpoint is still open (API v1). It shows if a mailbox had
   a heartbeat in the last 120 seconds.
 - Requests are not signed yet. A per-sender rate limit is not added yet.

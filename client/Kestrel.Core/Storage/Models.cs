@@ -48,6 +48,33 @@ public sealed class Contact
     public uint OneTimePreKeyId { get; set; }
     public RatchetState? Ratchet { get; set; }
     public List<ChatMessage> Messages { get; set; } = new();
+    /// <summary>True while Kestrel must send this contact a request with your invite.</summary>
+    public bool ContactRequestPending { get; set; }
+
+    /// <summary>Make a contact from a checked invite. Hex fields are stored in lowercase.</summary>
+    public static Contact FromInvite(Invite invite, string? name = null)
+    {
+        var raw = string.IsNullOrWhiteSpace(name) ? (invite.Name ?? "") : name;
+        var sb = new System.Text.StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (!char.IsControl(ch)) sb.Append(ch);
+        }
+        var clean = sb.ToString().Trim();
+        if (clean.Length > 40) clean = clean[..40].Trim();
+        if (clean.Length == 0) clean = "Contact";
+        return new Contact
+        {
+            Name = clean,
+            UserId = invite.UserId.ToLowerInvariant(),
+            MailboxId = invite.MailboxId.ToLowerInvariant(),
+            SignedPreKey = invite.SignedPreKey.ToLowerInvariant(),
+            SignedPreKeySig = invite.SignedPreKeySig.ToLowerInvariant(),
+            SignedPreKeyId = invite.SignedPreKeyId,
+            OneTimePreKey = invite.OneTimePreKey.ToLowerInvariant(),
+            OneTimePreKeyId = invite.OneTimePreKeyId,
+        };
+    }
 
     public Invite ToInvite() => new()
     {

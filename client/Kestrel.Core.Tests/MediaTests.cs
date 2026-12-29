@@ -185,7 +185,7 @@ public class MediaMessengerTests
         Assert.False(File.Exists(Path.Combine(alice.Dir, "media", sent.MediaId + ".jpg")));
 
         var got = await bob.Messenger.ReceiveAsync();
-        var received = Assert.Single(got);
+        var received = Assert.Single(got.Messages);
         Assert.Equal("image", received.Message.Kind);
         Assert.Equal("photo.jpg", received.Message.FileName);
         Assert.Equal("image/jpeg", received.Message.Mime);
@@ -196,7 +196,7 @@ public class MediaMessengerTests
         // The ratchet still works after the media chunks.
         var aliceInBob = bob.Store.Contacts[0];
         await bob.Messenger.SendTextAsync(aliceInBob, "Got the photo");
-        var text = Assert.Single(await alice.Messenger.ReceiveAsync());
+        var text = Assert.Single((await alice.Messenger.ReceiveAsync()).Messages);
         Assert.Equal("Got the photo", text.Message.Text);
     }
 
@@ -217,7 +217,7 @@ public class MediaMessengerTests
         Assert.True(relay.Deposited.Count >= 4);
 
         var got = await bob.Messenger.ReceiveAsync();
-        var received = Assert.Single(got);
+        var received = Assert.Single(got.Messages);
         Assert.Equal("video", received.Message.Kind);
         Assert.Equal("clip.mp4", received.Message.FileName);
         Assert.Equal("video/mp4", received.Message.Mime);
@@ -247,6 +247,31 @@ public class MediaMessengerTests
     }
 
     [Fact]
+    public async Task ContactRequestGoesOutBeforeImage()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+
+        // Bob sends an image to a new contact. The contact request goes first.
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+        aliceInBob.ContactRequestPending = true;
+        var image = MakeFile(2400, "SECRET_IMAGE_DATA_MARKER");
+        await bob.Messenger.SendMediaAsync(aliceInBob, image, "image", "photo.jpg", "image/jpeg");
+        Assert.False(aliceInBob.ContactRequestPending);
+        Assert.Equal(2, relay.Deposited.Count);
+
+        var got = await alice.Messenger.ReceiveAsync();
+        var bobInAlice = Assert.Single(got.AddedContacts);
+        var received = Assert.Single(got.Messages);
+        Assert.Equal(bobInAlice.Id, received.Contact.Id);
+        Assert.Equal("image", received.Message.Kind);
+        Assert.Equal(image, alice.Media.Read(received.Message.MediaId));
+    }
+
+    [Fact]
     public async Task TextCanBeSentBetweenMediaChunks()
     {
         using var relay = new FakeRelay();
@@ -271,10 +296,10 @@ public class MediaMessengerTests
         Assert.Equal(3, transfer.SentChunks);
 
         var got = await bob.Messenger.ReceiveAsync();
-        Assert.Equal(2, got.Count);
-        Assert.Equal("Between the chunks", got[0].Message.Text);
-        Assert.Equal("image", got[1].Message.Kind);
-        Assert.Equal(image, bob.Media.Read(got[1].Message.MediaId));
+        Assert.Equal(2, got.Messages.Count);
+        Assert.Equal("Between the chunks", got.Messages[0].Message.Text);
+        Assert.Equal("image", got.Messages[1].Message.Kind);
+        Assert.Equal(image, bob.Media.Read(got.Messages[1].Message.MediaId));
     }
 
     [Fact]

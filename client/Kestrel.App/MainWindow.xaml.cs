@@ -402,24 +402,60 @@ public partial class MainWindow : Window
         if (!await _netLock.WaitAsync(0)) return;
         try
         {
-            var got = await messenger.ReceiveAsync();
+            ReceiveResult got;
+            string? error = null;
+            try
+            {
+                got = await messenger.ReceiveAsync();
+            }
+            catch (Exception ex)
+            {
+                got = new ReceiveResult();
+                error = ex.Message;
+            }
+            // Try pending contact requests even when receiving failed.
+            var sentRequests = await messenger.SendPendingContactRequestsAsync();
             await Dispatcher.InvokeAsync(() =>
             {
                 if (_store is null) return;
-                if (got.Count > 0)
+                if (error is not null)
+                {
+                    if (MainPanel.Visibility == Visibility.Visible)
+                        StatusText.Text = "Cannot reach the server: " + error;
+                    return;
+                }
+                var addedNames = new List<string>();
+                ContactItem? firstAdded = null;
+                foreach (var contact in got.AddedContacts)
+                {
+                    if (_contacts.Any(i => i.Contact.UserId == contact.UserId)) continue;
+                    var item = new ContactItem { Contact = contact };
+                    _contacts.Add(item);
+                    addedNames.Add(contact.Name);
+                    firstAdded ??= item;
+                }
+                if (_selected is null && firstAdded is not null)
+                    ContactsList.SelectedItem = firstAdded;
+                if (got.Messages.Count > 0)
                 {
                     RefreshMessages();
                     StatusText.Text = "New message received.";
                 }
+                else if (addedNames.Count == 1)
+                {
+                    StatusText.Text = $"New contact added: {addedNames[0]}.";
+                }
+                else if (addedNames.Count > 1)
+                {
+                    StatusText.Text = "New contacts added.";
+                }
+                else if (sentRequests > 0)
+                {
+                    StatusText.Text = sentRequests == 1
+                        ? "Your invite was sent to a new contact."
+                        : "Your invite was sent to new contacts.";
+                }
                 UpdateOnlineStatus();
-            });
-        }
-        catch (Exception ex)
-        {
-            await Dispatcher.InvokeAsync(() =>
-            {
-                if (MainPanel.Visibility == Visibility.Visible)
-                    StatusText.Text = "Cannot reach the server: " + ex.Message;
             });
         }
         finally
@@ -634,7 +670,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void MediaDelete_Click(object sender, RoutedEventArgs e)
+    private async void MediaDelete_Click(object sender, RoutedEventArgs e)
     {
         if (_mediaStore is null || _store is null || _selected is null) return;
         if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
@@ -646,8 +682,12 @@ public partial class MainWindow : Window
             $"Delete this {kindText} from Kestrel?\nThe message and the sealed file are removed from your user folder.",
             "Kestrel", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
         if (answer != MessageBoxResult.Yes) return;
+        await _netLock.WaitAsync();
         try
         {
+            if (_store is null || _mediaStore is null) return;
+            // Receiving can add messages while the question is open. Check again.
+            if (!contact.Messages.Contains(msg)) return;
             contact.Messages.Remove(msg);
             // Keep the sealed file if another message still points to the same media.
             var stillUsed = _store.Contacts.Any(c => c.Messages.Any(m => m.IsMedia && m.MediaId == mediaId));
@@ -661,6 +701,10 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             StatusText.Text = $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]} not deleted: {ex.Message}";
+        }
+        finally
+        {
+            _netLock.Release();
         }
     }
 
@@ -794,7 +838,7 @@ public partial class MainWindow : Window
         win.ShowDialog();
     }
 
-    private void AddContactButton_Click(object sender, RoutedEventArgs e)
+    private async void AddContactButton_Click(object sender, RoutedEventArgs e)
     {
         if (_store is null) return;
         var win = new AddContactWindow { Owner = this };
@@ -805,30 +849,70 @@ public partial class MainWindow : Window
             MessageBox.Show("That is your own invite code.", "Kestrel", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        if (_store.Contacts.Any(c => c.UserId == invite.UserId))
+        var contact = Contact.FromInvite(invite, win.ResultName);
+        // Kestrel sends your invite so the contact adds you automatically.
+        contact.ContactRequestPending = true;
+        var alreadyAdded = false;
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null) return;
+            // A contact request may have added this contact while the dialog was open.
+            alreadyAdded = _store.Contacts.Any(c => c.UserId == contact.UserId);
+            if (!alreadyAdded)
+            {
+                _store.Contacts.Add(contact);
+                SaveStore();
+            }
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+        if (alreadyAdded)
         {
             MessageBox.Show("This contact is already in your list.", "Kestrel", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        var name = win.ResultName;
-        if (string.IsNullOrWhiteSpace(name)) name = string.IsNullOrWhiteSpace(invite.Name) ? "Contact" : invite.Name;
-        var contact = new Contact
-        {
-            Name = name.Trim(),
-            UserId = invite.UserId,
-            MailboxId = invite.MailboxId,
-            SignedPreKey = invite.SignedPreKey,
-            SignedPreKeySig = invite.SignedPreKeySig,
-            SignedPreKeyId = invite.SignedPreKeyId,
-            OneTimePreKey = invite.OneTimePreKey,
-            OneTimePreKeyId = invite.OneTimePreKeyId,
-        };
-        _store.Contacts.Add(contact);
-        SaveStore();
         var item = new ContactItem { Contact = contact };
         _contacts.Add(item);
         ContactsList.SelectedItem = item;
         UpdateOnlineStatus();
+        StatusText.Text = $"Contact added. Sending your invite to {contact.Name}…";
+        await SendContactRequestAsync(contact);
+    }
+
+    private async Task SendContactRequestAsync(Contact contact)
+    {
+        var messenger = _messenger;
+        if (messenger is null)
+        {
+            if (MainPanel.Visibility == Visibility.Visible)
+                StatusText.Text = "Contact added. Kestrel will send your invite when it connects.";
+            return;
+        }
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null || _messenger is null) return;
+            var sent = await messenger.SendContactRequestAsync(contact);
+            if (MainPanel.Visibility == Visibility.Visible)
+            {
+                if (sent)
+                    StatusText.Text = $"Contact added. Your invite was sent to {contact.Name}.";
+                else if (!contact.ContactRequestPending)
+                    StatusText.Text = "Contact added.";
+            }
+        }
+        catch (Exception)
+        {
+            if (MainPanel.Visibility == Visibility.Visible)
+                StatusText.Text = "Contact added. Kestrel will send your invite when it can.";
+        }
+        finally
+        {
+            _netLock.Release();
+        }
     }
 
     private async void SettingsButton_Click(object sender, RoutedEventArgs e)

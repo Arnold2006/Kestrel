@@ -233,6 +233,13 @@ public class MessengerTests
         return (account, store, vault, new RelayClient(relayUrl));
     }
 
+    private static Messenger NewMessenger(StoreData store, Vault vault, RelayClient relay,
+        MediaStore? media = null, Func<DateTimeOffset>? clock = null)
+    {
+        return new Messenger(store, relay,
+            () => vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(store)), media, clock);
+    }
+
     private static Contact AddContact(StoreData store, Invite invite, string name)
     {
         var c = new Contact
@@ -273,23 +280,23 @@ public class MessengerTests
 
         var aliceInBob = AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
         var received = await bob.ReceiveAsync();
-        Assert.Single(received);
-        Assert.Equal("Hello Bob", received[0].Message.Text);
-        Assert.Equal(aliceInBob.Id, received[0].Contact.Id);
+        Assert.Single(received.Messages);
+        Assert.Equal("Hello Bob", received.Messages[0].Message.Text);
+        Assert.Equal(aliceInBob.Id, received.Messages[0].Contact.Id);
 
         // Bob replies twice.
         await bob.SendTextAsync(aliceInBob, "Hi Alice");
         await bob.SendTextAsync(aliceInBob, "How are you?");
         var aliceReceived = await alice.ReceiveAsync();
-        Assert.Equal(2, aliceReceived.Count);
-        Assert.Equal("Hi Alice", aliceReceived[0].Message.Text);
-        Assert.Equal("How are you?", aliceReceived[1].Message.Text);
+        Assert.Equal(2, aliceReceived.Messages.Count);
+        Assert.Equal("Hi Alice", aliceReceived.Messages[0].Message.Text);
+        Assert.Equal("How are you?", aliceReceived.Messages[1].Message.Text);
 
         // Alice sends again, now on an established ratchet session.
         await alice.SendTextAsync(bobInAlice, "Good, thanks");
         var bobReceived = await bob.ReceiveAsync();
-        Assert.Single(bobReceived);
-        Assert.Equal("Good, thanks", bobReceived[0].Message.Text);
+        Assert.Single(bobReceived.Messages);
+        Assert.Equal("Good, thanks", bobReceived.Messages[0].Message.Text);
 
         // The relay stored only opaque packets: no plaintext anywhere.
         foreach (var packet in relay.Deposited)
@@ -321,7 +328,192 @@ public class MessengerTests
         var bobInAlice = AddContact(aliceStore, Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode()), "Bob");
         await alice.SendTextAsync(bobInAlice, "from stranger");
         var received = await bob.ReceiveAsync();
-        Assert.Empty(received);
+        Assert.Empty(received.Messages);
+        Assert.Empty(received.AddedContacts);
+        Assert.Empty(bobStore.Contacts);
+    }
+
+    [Fact]
+    public async Task ContactRequestAddsSenderAutomatically()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        // Alice gives her invite code to Bob. Bob adds her. Alice has not added Bob.
+        var aliceInvite = Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode());
+        var aliceInBob = AddContact(bobStore, aliceInvite, "Alice");
+        aliceInBob.ContactRequestPending = true;
+        Assert.True(await bob.SendContactRequestAsync(aliceInBob));
+        Assert.False(aliceInBob.ContactRequestPending);
+        Assert.Null(aliceInBob.Ratchet);
+
+        // The request adds Bob to Alice's contacts. It is not a chat message.
+        var got = await alice.ReceiveAsync();
+        Assert.Empty(got.Messages);
+        var bobInAlice = Assert.Single(got.AddedContacts);
+        Assert.Equal(bobAcc.UserId, bobInAlice.UserId);
+        Assert.Equal(bobAcc.MailboxId, bobInAlice.MailboxId);
+        Assert.Equal("Bob", bobInAlice.Name);
+        Assert.Null(bobInAlice.Ratchet);
+        Assert.Same(bobInAlice, Assert.Single(aliceStore.Contacts));
+
+        // The relay only holds sealed bytes, without Bob's name.
+        Assert.NotEmpty(relay.Deposited);
+        foreach (var packet in relay.Deposited)
+            Assert.DoesNotContain("Bob", System.Text.Encoding.UTF8.GetString(packet));
+
+        // Bob writes first. Alice has Bob as a contact and can read it.
+        await bob.SendTextAsync(aliceInBob, "Hi Alice");
+        var fromBob = await alice.ReceiveAsync();
+        var fromBobText = Assert.Single(fromBob.Messages);
+        Assert.Equal("Hi Alice", fromBobText.Message.Text);
+        Assert.Equal(bobInAlice.Id, fromBobText.Contact.Id);
+
+        // Alice replies. Bob can read it.
+        await alice.SendTextAsync(bobInAlice, "Hi Bob");
+        var fromAlice = await bob.ReceiveAsync();
+        Assert.Equal("Hi Bob", Assert.Single(fromAlice.Messages).Message.Text);
+        Assert.Equal(2, bobInAlice.Messages.Count);
+        Assert.Equal(2, aliceStore.Contacts[0].Messages.Count);
+    }
+
+    [Fact]
+    public async Task AutoAddedContactCanSendFirst()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        var aliceInBob = AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        aliceInBob.ContactRequestPending = true;
+        Assert.True(await bob.SendContactRequestAsync(aliceInBob));
+        var got = await alice.ReceiveAsync();
+        var bobInAlice = Assert.Single(got.AddedContacts);
+
+        // Alice writes first, using the contact that the request added.
+        await alice.SendTextAsync(bobInAlice, "Hello Bob");
+        var fromAlice = await bob.ReceiveAsync();
+        Assert.Equal("Hello Bob", Assert.Single(fromAlice.Messages).Message.Text);
+        Assert.Equal(bobAcc.UserId, bobInAlice.UserId);
+    }
+
+    [Fact]
+    public async Task PendingContactRequestIsSentLater()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var now = DateTimeOffset.UtcNow;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay, clock: () => now);
+        await bob.EnsureMailboxAsync();
+
+        // Alice has not opened Kestrel yet, so her mailbox is not on the relay.
+        var aliceInBob = AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        aliceInBob.ContactRequestPending = true;
+        Assert.Equal(0, await bob.SendPendingContactRequestsAsync());
+        Assert.True(aliceInBob.ContactRequestPending);
+        Assert.Null(aliceInBob.Ratchet);
+        // A retry right away waits for the backoff delay.
+        Assert.Equal(0, await bob.SendPendingContactRequestsAsync());
+
+        await alice.EnsureMailboxAsync();
+        now += TimeSpan.FromSeconds(10);
+        Assert.Equal(1, await bob.SendPendingContactRequestsAsync());
+        Assert.False(aliceInBob.ContactRequestPending);
+        Assert.Equal(0, await bob.SendPendingContactRequestsAsync());
+
+        var got = await alice.ReceiveAsync();
+        var bobInAlice = Assert.Single(got.AddedContacts);
+        Assert.Equal(bobAcc.UserId, bobInAlice.UserId);
+    }
+
+    [Fact]
+    public async Task ContactRequestWithBadInviteIsDropped()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        await aliceRelay.CreateMailboxAsync(aliceAcc.MailboxId, aliceAcc.ReadKey);
+        var aliceInvite = Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode());
+        var bobAcc = AccountFactory.NewAccount("Bob");
+        var malloryAcc = AccountFactory.NewAccount("Mallory");
+
+        // A valid invite from another user, not from the sender of the packet.
+        await DepositFakeContactRequest(aliceRelay, aliceAcc, bobAcc, aliceInvite,
+            Invite.Parse(AccountFactory.MakeInvite(malloryAcc).ToCode()));
+        // A changed invite: the signature no longer matches the user ID.
+        var broken = Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode());
+        broken.UserId = aliceAcc.UserId;
+        await DepositFakeContactRequest(aliceRelay, aliceAcc, bobAcc, aliceInvite, broken);
+        // A contact request with no invite.
+        await DepositFakeContactRequest(aliceRelay, aliceAcc, bobAcc, aliceInvite, null);
+
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var got = await alice.ReceiveAsync();
+        Assert.Empty(got.Messages);
+        Assert.Empty(got.AddedContacts);
+        Assert.Empty(aliceStore.Contacts);
+    }
+
+    [Fact]
+    public async Task PendingContactRequestGoesOutBeforeText()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        // Bob writes to Alice before the contact request went out.
+        var aliceInBob = AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        aliceInBob.ContactRequestPending = true;
+        await bob.SendTextAsync(aliceInBob, "First message");
+        Assert.False(aliceInBob.ContactRequestPending);
+        Assert.Equal(2, relay.Deposited.Count);
+
+        // Alice gets the contact request first, then the text in the same fetch.
+        var got = await alice.ReceiveAsync();
+        var bobInAlice = Assert.Single(got.AddedContacts);
+        var msg = Assert.Single(got.Messages);
+        Assert.Equal("First message", msg.Message.Text);
+        Assert.Equal(bobInAlice.Id, msg.Contact.Id);
+        Assert.Equal("Bob", bobInAlice.Name);
+
+        await alice.SendTextAsync(bobInAlice, "Hello Bob");
+        var reply = await bob.ReceiveAsync();
+        Assert.Equal("Hello Bob", Assert.Single(reply.Messages).Message.Text);
+    }
+
+    private static async Task DepositFakeContactRequest(RelayClient aliceRelay, AccountData aliceAcc,
+        AccountData sender, Invite aliceInvite, Invite? carriedInvite)
+    {
+        var (x3dh, _) = X3dh.Initiate(
+            Bytes.HexToBytes(sender.EdSecret), Bytes.HexToBytes(sender.UserId), aliceInvite);
+        var state = DoubleRatchet.InitInitiator(x3dh, Bytes.HexToBytes(aliceInvite.SignedPreKey));
+        var envelope = Protocol.EncodeEnvelope(new ChatEnvelope { Type = "contact_request", Invite = carriedInvite });
+        var (_, ratchetPacket) = DoubleRatchet.Encrypt(state, envelope);
+        var packet = Protocol.BuildPreKeyPacket(x3dh, ratchetPacket);
+        await aliceRelay.DepositAsync(aliceAcc.MailboxId, packet);
     }
 
     [Fact]

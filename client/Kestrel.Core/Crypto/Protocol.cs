@@ -6,7 +6,7 @@ namespace Kestrel.Core.Crypto;
 /// <summary>Plain chat message envelope, sent inside the encrypted packet.</summary>
 public sealed class ChatEnvelope
 {
-    /// <summary>"text" or "media_chunk".</summary>
+    /// <summary>"text", "media_chunk" or "contact_request".</summary>
     public string Type { get; set; } = "text";
     public string Body { get; set; } = "";
     public long Timestamp { get; set; }
@@ -22,6 +22,9 @@ public sealed class ChatEnvelope
     public long Size { get; set; }
     public string? Caption { get; set; }
     public byte[]? Data { get; set; }
+
+    // Contact request field. The sender's invite lets the receiver add the sender.
+    public Invite? Invite { get; set; }
 }
 
 /// <summary>

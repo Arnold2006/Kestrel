@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.9.2"
+  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.9.3"
            UpgradeCode="7E0C2F5A-6B1D-4C8E-9F3A-2D5B8C1E4A70"
            Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
     <SummaryInformation Description="Kestrel private messenger" />
