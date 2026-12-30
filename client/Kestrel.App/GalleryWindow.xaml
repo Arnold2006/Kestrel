@@ -1,0 +1,92 @@
+<Window x:Class="Kestrel.App.GalleryWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Icon="Assets/Kestrel.ico"
+        Title="Gallery - Kestrel" Height="680" Width="920" MinHeight="480" MinWidth="760"
+        Background="{StaticResource WindowBackground}"
+        Foreground="{StaticResource TextPrimary}"
+        WindowStartupLocation="CenterOwner">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}"
+                BorderThickness="0,0,0,1" Padding="22,16">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Gallery" FontSize="24" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                    <TextBlock Text="All images, videos and files in this user folder." Foreground="{StaticResource TextSecondary}"
+                               FontSize="12" Margin="0,4,0,0"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="CountText" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                    <Button x:Name="RefreshButton" Content="Refresh" Click="RefreshButton_Click"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="1">
+            <ListBox x:Name="ItemsList" Background="Transparent" BorderThickness="0"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid Margin="2,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="148"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="144" Height="96" Background="#05070B" CornerRadius="8"
+                                    ClipToBounds="True" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                <Grid>
+                                    <Image Source="{Binding Thumbnail}" Visibility="{Binding ThumbnailVisibility}"
+                                           Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                    <TextBlock Text="{Binding PlaceholderText}" Visibility="{Binding PlaceholderVisibility}"
+                                               Foreground="{StaticResource TextSecondary}" FontWeight="SemiBold" FontSize="12"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Grid>
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="14,0,14,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding FileName}" FontSize="14" FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding FileName}"/>
+                                <TextBlock Text="{Binding DetailsText}" FontSize="12" Foreground="{StaticResource TextSecondary}"
+                                           Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="{Binding UsageText}" FontSize="12" Foreground="{StaticResource TextSecondary}"
+                                           Margin="0,4,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2" Width="86" VerticalAlignment="Center">
+                                <Button Content="View" Tag="{Binding MediaId}" Click="ViewButton_Click"
+                                        IsEnabled="{Binding CanView}" ToolTip="{Binding ViewTip}"
+                                        ToolTipService.ShowOnDisabled="True" Padding="12,6" FontSize="12"/>
+                                <Button Content="Export" Tag="{Binding MediaId}" Click="ExportButton_Click"
+                                        Margin="0,6,0,0" Padding="12,6" FontSize="12"/>
+                                <Button Content="Delete" Tag="{Binding MediaId}" Click="DeleteButton_Click"
+                                        Margin="0,6,0,0" Style="{StaticResource DangerButton}" Padding="12,6" FontSize="12"/>
+                            </StackPanel>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock x:Name="EmptyHint" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center"
+                       TextAlignment="Center" TextWrapping="Wrap" MaxWidth="420"
+                       Foreground="{StaticResource TextSecondary}" FontSize="14"
+                       Text="No media files yet.&#10;Send an image, video or file in a chat. Sealed files that are not in a chat also show here."/>
+        </Grid>
+
+        <Border Grid.Row="2" Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}"
+                BorderThickness="0,1,0,0" Padding="18,8">
+            <TextBlock x:Name="StatusText" FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+        </Border>
+    </Grid>
+</Window>

@@ -167,6 +167,7 @@ public partial class MainWindow : Window
     private MediaStore? _mediaStore;
     private readonly Dictionary<string, ImageSource?> _previewCache = new();
     private readonly Dictionary<string, ImageSource?> _avatarCache = new();
+    private readonly HashSet<string> _activeMediaIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ObservableCollection<ContactItem> _contacts = new();
     private readonly ObservableCollection<GroupItem> _groups = new();
     private readonly ObservableCollection<InviteItem> _invites = new();
@@ -1276,6 +1277,7 @@ public partial class MainWindow : Window
             transfer = await Task.Run(() => group is not null
                 ? messenger.PrepareGroupMedia(group, bytes, kind, fileName, mime, "")
                 : messenger.PrepareMedia(contact!, bytes, kind, fileName, mime, ""));
+            lock (_activeMediaIds) _activeMediaIds.Add(transfer.MediaId);
             var total = transfer.TotalChunks;
             while (transfer.SentChunks < total)
             {
@@ -1332,11 +1334,77 @@ public partial class MainWindow : Window
         }
         finally
         {
-            if (!sent && transfer is not null) messenger.CancelMedia(transfer);
+            if (transfer is not null)
+            {
+                lock (_activeMediaIds) _activeMediaIds.Remove(transfer.MediaId);
+                if (!sent) messenger.CancelMedia(transfer);
+            }
         }
     }
 
     // ---------- Buttons ----------
+
+    private void GalleryButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store?.Account is null || _mediaStore is null || _vault is null) return;
+        var win = new GalleryWindow(_mediaStore, LoadGalleryEntriesAsync, DeleteGalleryMediaAsync) { Owner = this };
+        win.ShowDialog();
+    }
+
+    private async Task<IReadOnlyList<GalleryEntry>> LoadGalleryEntriesAsync()
+    {
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store?.Account is null || _mediaStore is null) return Array.Empty<GalleryEntry>();
+            return GalleryBuilder.Build(_store, _mediaStore.ListFiles(), IsMediaSending);
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+    }
+
+    private bool IsMediaSending(string mediaId)
+    {
+        lock (_activeMediaIds) return _activeMediaIds.Contains(mediaId);
+    }
+
+    /// <summary>Delete one media file from the Gallery. Chat messages and profile picture links that use it are removed too.</summary>
+    private async Task<MediaReferenceRemoval> DeleteGalleryMediaAsync(string mediaId)
+    {
+        if (!MediaStore.IsValidMediaId(mediaId)) throw new ArgumentException("Bad media ID.");
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store?.Account is null || _mediaStore is null || _vault is null)
+                throw new InvalidOperationException("The account is locked.");
+            if (IsMediaSending(mediaId))
+                throw new InvalidOperationException("This file is still being sent. Wait until the send finishes.");
+            // Save the chat and profile changes first. If the save fails, the sealed
+            // file stays and no chat message points to a missing file.
+            var removed = _store.RemoveMediaReferences(mediaId);
+            if (removed.OwnAvatar)
+            {
+                foreach (var c in _store.Contacts.Where(c => !c.GroupOnly)) c.ProfilePending = true;
+            }
+            if (removed.Changed) SaveStore();
+            _previewCache.Remove(mediaId);
+            _avatarCache.Clear();
+            RefreshMessages();
+            RefreshContactAvatars();
+            UpdateHeaderAvatar();
+            _mediaStore.Delete(mediaId);
+            StatusText.Text = removed.Messages > 0
+                ? "Media deleted from the Gallery and its chat messages were removed."
+                : "Media deleted from the Gallery.";
+            return removed;
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+    }
 
     private async void ProfileButton_Click(object sender, RoutedEventArgs e)
     {

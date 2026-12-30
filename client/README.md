@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.10-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.11-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.10-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.11-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -245,6 +245,15 @@ The app needs an internet connection.
   Delete asks first, then removes the message from the chat and deletes the
   sealed `.kmedia` file from your user folder. The other person keeps
   their own copy.
+- Gallery: click **Gallery** in the top bar to see all sealed media files in
+  your user folder, including files that no chat message uses. Each row shows
+  the file name, type, size, date and where it is used (chat, group or profile
+  picture). Images get a small preview. **View** opens images and videos in the
+  media viewer. **Export** writes a decrypted copy to the place you pick.
+  **Delete** asks first, then removes the sealed file and every chat message or
+  profile picture link that uses it from this user folder. The other person
+  keeps their copy. A file that is still being sent cannot be deleted.
+  Large files with no saved message details are checked when you click View.
 - Black theme: all Kestrel windows use a dark theme with a dark title bar.
   The theme has dark panels, rounded cards and buttons, dark input fields
   and thin dark scroll bars.
@@ -307,6 +316,10 @@ The app needs an internet connection.
   rejected. Long names keep the split part suffix.
 - Media delete: deleting a sealed media file removes it from the user
   folder, and deleting it again is safe.
+- Gallery: sealed media files are listed newest first, and bad names and temp
+  files are skipped. File bytes are checked for image, video, ZIP and RAR
+  types when a file has no saved message details. Removing a media file also
+  removes its chat messages and profile picture links, and keeps other files.
 - Media limits and retry: the size limit covers a 500 MB file (854 chunks).
   When a mailbox is full, a direct or group sender waits and sends the same
   chunk again after the receiver fetches. A group member mailbox stays on the

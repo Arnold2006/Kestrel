@@ -343,6 +343,13 @@ public sealed class Group
     }
 }
 
+/// <summary>What one media cleanup removed from the store.</summary>
+public sealed record MediaReferenceRemoval(int DirectMessages, int GroupMessages, bool OwnAvatar, int ContactAvatars)
+{
+    public int Messages => DirectMessages + GroupMessages;
+    public bool Changed => Messages > 0 || OwnAvatar || ContactAvatars > 0;
+}
+
 public sealed class StoreData
 {
     public int Version { get; set; } = 1;
@@ -372,6 +379,41 @@ public sealed class StoreData
         }
         return false;
     }
+
+    /// <summary>
+    /// Remove every chat message and profile picture link that points to one media file.
+    /// The caller deletes the sealed file and saves the store.
+    /// </summary>
+    public MediaReferenceRemoval RemoveMediaReferences(string? mediaId)
+    {
+        if (!MediaStore.IsValidMediaId(mediaId)) return new MediaReferenceRemoval(0, 0, false, 0);
+        var id = mediaId!;
+        var ownAvatar = false;
+        if (Account is not null && SameMediaId(Account.AvatarId, id))
+        {
+            Account.AvatarId = "";
+            ownAvatar = true;
+        }
+        var contactAvatars = 0;
+        var directMessages = 0;
+        foreach (var c in Contacts)
+        {
+            if (SameMediaId(c.AvatarId, id))
+            {
+                c.AvatarId = "";
+                c.AvatarVersion = "";
+                contactAvatars++;
+            }
+            directMessages += c.Messages.RemoveAll(m => m.IsMedia && SameMediaId(m.MediaId, id));
+        }
+        var groupMessages = 0;
+        foreach (var g in Groups)
+            groupMessages += g.Messages.RemoveAll(m => m.IsMedia && SameMediaId(m.MediaId, id));
+        return new MediaReferenceRemoval(directMessages, groupMessages, ownAvatar, contactAvatars);
+    }
+
+    private static bool SameMediaId(string? left, string right) =>
+        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 }
 
 public static class AccountFactory

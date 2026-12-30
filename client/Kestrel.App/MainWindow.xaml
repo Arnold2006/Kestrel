@@ -68,6 +68,7 @@
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
                         <Button Content="My invite code" Click="InviteButton_Click"/>
                         <Button Content="Add contact" Margin="8,0,0,0" Click="AddContactButton_Click"/>
+                        <Button Content="Gallery" Margin="8,0,0,0" Click="GalleryButton_Click" ToolTip="View, export or delete all media files"/>
                         <Button Content="Settings" Margin="8,0,0,0" Click="SettingsButton_Click"/>
                         <Button Content="Lock" Margin="8,0,0,0" Click="LockButton_Click"/>
                     </StackPanel>
