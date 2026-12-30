@@ -31,13 +31,15 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.11-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.12-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
-internet.
+internet. The build script also checks the MSI tables: the data folder
+component is permanent, and no installed file, copy or remove rule
+touches the data folder or `kestrel.vault`.
 
 ## Install
 
-1. Run `Kestrel-0.9.11-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.12-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -52,9 +54,11 @@ internet.
 5. Uninstall from Windows Settings > Apps. If you install a newer
    version over an old one, the old app files are removed first.
 
-Uninstall removes the app files, shortcuts and registry values only.
-It never removes the files in your data folder, so your users stay for
-the next install.
+Uninstall removes the app files, shortcuts and install-folder registry
+values only. The data folder component is permanent in the MSI. Uninstall
+never removes the data folder, its `DataDir` value or any user files,
+including `kestrel.vault`. The installer never writes, copies, moves or
+deletes files in user folders. Your users stay for the next install.
 
 ## Users and login
 
@@ -73,6 +77,12 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
 - Each Kestrel user has its own vault, settings, contacts, messages and
   Tor data folder (`<base>\<username>\tor`). Two Kestrel users can run
   in two app windows at the same time.
+- A Kestrel user can be open in only one Kestrel window at a time. While
+  an account is open, Kestrel keeps an exclusive lock on `kestrel.lock` in
+  the user folder. If you try to log in or create the same user in another
+  window, Kestrel refuses and says the user is open in another window.
+  Click **Lock** or close the window to release the lock. Other Kestrel
+  users can still run in other windows at the same time.
 - Each user folder is private to the Windows user who made it, plus
   Windows administrators. Other Windows users on the same computer cannot
   read or change it. New vaults use only the passphrase (Argon2id) and are
@@ -130,7 +140,13 @@ The app needs an internet connection.
   The file key is made from your passphrase with Argon2id and a random
   salt through HKDF-SHA256. The store is sealed with XChaCha20-Poly1305.
   Old version 1 vaults also used a Windows DPAPI key; the app opens them
-  once and upgrades them to version 2.
+  once and upgrades them to version 2. From login until Lock or exit, an
+  open session keeps `kestrel.vault` open with a share mode that blocks
+  writes, deletes and renames. It also holds `kestrel.lock` exclusively.
+  So another Kestrel window or program cannot overwrite or delete an open
+  vault. A save writes a complete temp copy first and copies it into the
+  open vault file. If Kestrel stops during that copy, the next login uses
+  the complete temp copy.
 - Contacts: an invite code holds the user ID, mailbox ID and the public
   prekeys, signed by the identity key. It never holds the read key.
 - Server address: Kestrel accepts `https://` addresses and `.onion`
@@ -274,7 +290,11 @@ The app needs an internet connection.
   state unchanged after a failed decrypt.
 - Vault: create/unlock/save, wrong passphrase fails, tampered file
   fails, no plaintext in the file, new vaults have no DPAPI key, old
-  version 1 vaults open and upgrade to the portable version.
+  version 1 vaults open and upgrade to the portable version. A second
+  session cannot unlock or overwrite an open vault, and a failed unlock
+  releases the lock. While a vault is open, writes, deletes and renames
+  of `kestrel.vault` fail. An incomplete copy into the vault file
+  recovers from the complete temp copy on the next unlock.
 - End to end through a fake relay: X3DH start, replies both ways,
   packets on the relay contain no plaintext.
 - Contact request: adding a contact sends the invite, the receiver adds
@@ -327,10 +347,12 @@ The app needs an internet connection.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
 - Users: the user folder is `<base>\<username>`; two users log in with
-  their own username and passphrase; duplicate names (ignoring case)
-  and bad usernames are rejected; an old root vault moves into the
-  typed username folder after login, but only when the name and
-  passphrase match.
+  their own username and passphrase at the same time; duplicate names
+  (ignoring case) and bad usernames are rejected; an old root vault moves
+  into the typed username folder after login, but only when the name and
+  passphrase match. A second login or create for an open user is refused,
+  and the vault file stays unchanged. The lock file is private and a
+  failed login releases the lock.
 
 Run `dotnet test` to check them on your computer.
 

@@ -2,7 +2,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <?define DataFolderSddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;CO)(A;;0x85;;;AU)" ?>
-  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.9.11"
+  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.9.12"
            UpgradeCode="7E0C2F5A-6B1D-4C8E-9F3A-2D5B8C1E4A70"
            Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
     <SummaryInformation Description="Kestrel private messenger" />
@@ -149,10 +149,13 @@
        registry and makes one subfolder per Kestrel username inside it.
        Signed-in Windows users may make their own user folder here. They get
        no access to folders made by other Windows users: the new folder is
-       owned by its maker, and the app tightens the folder to its owner. -->
+       owned by its maker, and the app tightens the folder to its owner.
+       Keep DataFolder permanent: uninstall must not remove the base folder,
+       its DataDir value or its permissions. The MSI never installs files in
+       this folder and has no RemoveFile or RemoveFolder rule for it. -->
   <Fragment>
     <DirectoryRef Id="DATADIR">
-      <Component Id="DataFolder" Guid="C3D4E5F6-3333-4444-8555-B66677778888">
+      <Component Id="DataFolder" Guid="C3D4E5F6-3333-4444-8555-B66677778888" Permanent="yes">
         <CreateFolder>
           <PermissionEx Id="DataFolderPerm" Sddl="$(var.DataFolderSddl)" />
         </CreateFolder>

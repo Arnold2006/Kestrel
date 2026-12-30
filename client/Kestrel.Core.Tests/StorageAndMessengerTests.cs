@@ -7,60 +7,183 @@ namespace Kestrel.Core.Tests;
 
 public class VaultTests
 {
-    private static Vault NewVault(string path, byte[] key) =>
-        new(path);
+    private static string NewVaultPath() =>
+        Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+
+    private static string ReadVaultFile(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private static void DeleteVaultDir(string path, params Vault?[] vaults)
+    {
+        foreach (var vault in vaults) vault?.Lock();
+        var dir = Path.GetDirectoryName(path)!;
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+    }
 
     [Fact]
     public void CreateUnlockSaveAndRead()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? vault2 = null;
         try
         {
-            var vault = new Vault(path);
             vault.Create("correct horse", Bytes.Random(32), memoryKb: 4096, iterations: 1);
             vault.SaveStoreJson("{\"hello\":\"world\"}");
             vault.Lock();
             Assert.True(vault.Exists);
 
-            var vault2 = new Vault(path);
+            vault2 = new Vault(path);
             vault2.Unlock("correct horse");
             Assert.Equal("{\"hello\":\"world\"}", vault2.ReadStoreJson());
         }
-        finally
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        }
+        finally { DeleteVaultDir(path, vault, vault2); }
     }
 
     [Fact]
     public void WrongPassphraseFails()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? vault2 = null;
         try
         {
-            var vault = new Vault(path);
             vault.Create("right pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
             vault.SaveStoreJson("{\"a\":1}");
-            var vault2 = new Vault(path);
+
+            // The open session holds the account lock.
+            vault2 = new Vault(path);
+            var busy = Assert.Throws<VaultException>(() => vault2.Unlock("right pass"));
+            Assert.Contains("another Kestrel window", busy.Message);
+
+            // After Lock, a wrong passphrase fails and releases the lock.
+            vault.Lock();
             var e = Assert.Throws<VaultException>(() => vault2.Unlock("wrong pass"));
             Assert.Contains("Wrong passphrase", e.Message);
             Assert.Throws<VaultException>(() => vault2.ReadStoreJson());
+            vault2.Unlock("right pass");
+            Assert.Equal("{\"a\":1}", vault2.ReadStoreJson());
+        }
+        finally { DeleteVaultDir(path, vault, vault2); }
+    }
+
+    [Fact]
+    public void SecondSessionCannotUnlockOrOverwriteAnOpenVault()
+    {
+        var path = NewVaultPath();
+        var first = new Vault(path);
+        var second = new Vault(path);
+        try
+        {
+            first.Create("right pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            first.SaveStoreJson("{\"value\":\"first\"}");
+            var before = ReadVaultFile(path);
+
+            var unlock = Assert.Throws<VaultException>(() => second.Unlock("right pass"));
+            Assert.Contains("another Kestrel window", unlock.Message);
+            var create = Assert.Throws<VaultException>(() =>
+                second.Create("other pass", Bytes.Random(32), memoryKb: 4096, iterations: 1));
+            Assert.Contains("another Kestrel window", create.Message);
+
+            // The second session changed nothing. The first session still reads its data.
+            Assert.Equal(before, ReadVaultFile(path));
+            Assert.Equal("{\"value\":\"first\"}", first.ReadStoreJson());
+
+            first.Lock();
+            second.Unlock("right pass");
+            Assert.Equal("{\"value\":\"first\"}", second.ReadStoreJson());
+        }
+        finally { DeleteVaultDir(path, first, second); }
+    }
+
+    [Fact]
+    public void OpenVaultFileCannotBeOverwrittenOrDeleted()
+    {
+        var path = NewVaultPath();
+        var other = path + ".other";
+        var vault = new Vault(path);
+        try
+        {
+            vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"value\":\"safe\"}");
+
+            // The open session holds the vault file with FileShare.Read.
+            Assert.Throws<IOException>(() => File.WriteAllText(path, "tampered"));
+            Assert.Throws<IOException>(() => File.Delete(path));
+            File.WriteAllText(other, "other");
+            var move = Record.Exception(() => File.Move(other, path, overwrite: true));
+            Assert.True(move is IOException or UnauthorizedAccessException, move?.GetType().Name ?? "no error");
+            Assert.True(File.Exists(other));
+            Assert.Equal("{\"value\":\"safe\"}", vault.ReadStoreJson());
         }
         finally
         {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            vault.Lock();
+            if (File.Exists(other)) File.Delete(other);
+            DeleteVaultDir(path, vault);
         }
+    }
+
+    [Fact]
+    public void SaveWritesInPlaceAndLeavesNoTempFile()
+    {
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? vault2 = null;
+        try
+        {
+            vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"value\":1}");
+            vault.SaveStoreJson("{\"value\":2}");
+            Assert.Equal("{\"value\":2}", vault.ReadStoreJson());
+            Assert.False(File.Exists(path + ".tmp"));
+            vault.Lock();
+
+            vault2 = new Vault(path);
+            vault2.Unlock("pass");
+            Assert.Equal("{\"value\":2}", vault2.ReadStoreJson());
+        }
+        finally { DeleteVaultDir(path, vault, vault2); }
+    }
+
+    [Fact]
+    public void IncompleteVaultCopyRecoversFromTheTempCopy()
+    {
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? recovered = null;
+        try
+        {
+            vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
+            vault.SaveStoreJson("{\"value\":\"kept\"}");
+            var good = ReadVaultFile(path);
+            // A save leaves a complete temp copy before it copies into the vault file.
+            File.WriteAllText(path + ".tmp", good);
+            vault.Lock();
+            // Simulate a stop in the middle of the copy into the vault file.
+            File.WriteAllText(path, "{\"cut");
+
+            recovered = new Vault(path);
+            recovered.Unlock("pass");
+            Assert.Equal("{\"value\":\"kept\"}", recovered.ReadStoreJson());
+            Assert.False(File.Exists(path + ".tmp"));
+            Assert.Equal(good, ReadVaultFile(path));
+        }
+        finally { DeleteVaultDir(path, vault, recovered); }
     }
 
     [Fact]
     public void TamperedFileFails()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? vault2 = null;
         try
         {
-            var vault = new Vault(path);
             vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
             vault.SaveStoreJson("{\"secret\":\"message\"}");
             vault.Lock();
@@ -73,42 +196,36 @@ public class VaultTests
             header.Cipher = Convert.ToBase64String(blob);
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
 
-            var vault2 = new Vault(path);
-            Assert.Throws<VaultException>(() => vault2.Unlock("pass"));
+            vault2 = new Vault(path);
+            var e = Assert.Throws<VaultException>(() => vault2.Unlock("pass"));
+            Assert.Contains("Wrong passphrase", e.Message);
         }
-        finally
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        }
+        finally { DeleteVaultDir(path, vault, vault2); }
     }
 
     [Fact]
     public void FileIsNotPlaintext()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        var vault = new Vault(path);
         try
         {
-            var vault = new Vault(path);
             vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
             vault.SaveStoreJson("{\"secret\":\"topsecretmessage\"}");
-            var text = File.ReadAllText(path);
+            var text = ReadVaultFile(path);
             Assert.DoesNotContain("topsecretmessage", text);
         }
-        finally
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        }
+        finally { DeleteVaultDir(path, vault); }
     }
 
     [Fact]
     public void NewVaultDoesNotUseWindowsDpapi()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? vault2 = null;
         try
         {
-            var vault = new Vault(path);
             vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
             vault.SaveStoreJson("{\"x\":1}");
             vault.Lock();
@@ -117,25 +234,23 @@ public class VaultTests
             Assert.Equal(2, header.Version);
             Assert.Equal("", header.DpapiKey);
 
-            var vault2 = new Vault(path);
+            vault2 = new Vault(path);
             vault2.Unlock("pass");
             Assert.Equal("{\"x\":1}", vault2.ReadStoreJson());
         }
-        finally
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        }
+        finally { DeleteVaultDir(path, vault, vault2); }
     }
 
     [Fact]
     public void LegacyV1VaultOpensAndUpgradesToPortable()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        var vault = new Vault(path);
+        Vault? vault2 = null;
+        Vault? bad = null;
         try
         {
             CreateLegacyV1Vault(path, "pass", "{\"x\":1}");
-            var vault = new Vault(path);
             vault.Unlock("pass");
             Assert.Equal(1, vault.Header.Version);
             Assert.Equal("{\"x\":1}", vault.ReadStoreJson());
@@ -144,24 +259,26 @@ public class VaultTests
             Assert.Equal(2, vault.Header.Version);
             Assert.Equal("", vault.Header.DpapiKey);
             Assert.Equal("{\"x\":1}", vault.ReadStoreJson());
+            vault.Lock();
 
-            var vault2 = new Vault(path);
+            vault2 = new Vault(path);
             vault2.Unlock("pass");
             Assert.Equal(2, vault2.Header.Version);
             Assert.Equal("{\"x\":1}", vault2.ReadStoreJson());
-            Assert.Throws<VaultException>(() => new Vault(path).Unlock("wrong pass"));
+            vault2.Lock();
+
+            bad = new Vault(path);
+            var wrong = Assert.Throws<VaultException>(() => bad.Unlock("wrong pass"));
+            Assert.Contains("Wrong passphrase", wrong.Message);
         }
-        finally
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        }
+        finally { DeleteVaultDir(path, vault, vault2, bad); }
     }
 
     [Fact]
     public void LegacyV1WithBadDpapiKeyGivesClearMessage()
     {
-        var path = Path.Combine(Path.GetTempPath(), "kestrel-test-" + Guid.NewGuid().ToString("N"), "kestrel.vault");
+        var path = NewVaultPath();
+        Vault? bad = null;
         try
         {
             CreateLegacyV1Vault(path, "pass", "{\"x\":1}");
@@ -169,14 +286,11 @@ public class VaultTests
             header.DpapiKey = Convert.ToBase64String(Bytes.Random(64));
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(header));
 
-            var e = Assert.Throws<VaultException>(() => new Vault(path).Unlock("pass"));
+            bad = new Vault(path);
+            var e = Assert.Throws<VaultException>(() => bad.Unlock("pass"));
             Assert.Contains("old account file", e.Message);
         }
-        finally
-        {
-            var dir = Path.GetDirectoryName(path)!;
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        }
+        finally { DeleteVaultDir(path, bad); }
     }
 
     /// <summary>Make a version 1 vault with the old Windows DPAPI key.</summary>

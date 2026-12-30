@@ -20,13 +20,20 @@ public class AccountStoreTests
         return dir;
     }
 
+    private static string ReadVaultFile(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
     [Fact]
     public void User_folder_is_the_username_under_the_base_folder()
     {
         var baseDir = TempDir();
         try
         {
-            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             Assert.Equal(Path.Combine(baseDir, "Alice"), created.Account.FolderPath);
             Assert.True(File.Exists(Path.Combine(baseDir, "Alice", "kestrel.vault")));
             Assert.True(AccountStore.AccountExists(baseDir, "Alice"));
@@ -46,7 +53,7 @@ public class AccountStoreTests
         var baseDir = TempDir();
         try
         {
-            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             var security = new DirectoryInfo(created.Account.FolderPath).GetAccessControl();
             Assert.True(security.AreAccessRulesProtected);
             var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier))
@@ -67,6 +74,12 @@ public class AccountStoreTests
                 .GetAccessRules(true, true, typeof(SecurityIdentifier))
                 .Cast<FileSystemAccessRule>().ToList();
             Assert.DoesNotContain(fileRules, r => r.IdentityReference.Value == authUsers.Value);
+            var lockFile = Path.Combine(created.Account.FolderPath, AccountStore.LockFileName);
+            Assert.True(File.Exists(lockFile));
+            var lockRules = new FileInfo(lockFile).GetAccessControl()
+                .GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().ToList();
+            Assert.DoesNotContain(lockRules, r => r.IdentityReference.Value == authUsers.Value);
         }
         finally { Directory.Delete(baseDir, true); }
     }
@@ -78,7 +91,7 @@ public class AccountStoreTests
         var baseDir = TempDir();
         try
         {
-            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             var dir = created.Account.FolderPath;
             var info = new DirectoryInfo(dir);
             var wide = new DirectorySecurity();
@@ -94,7 +107,8 @@ public class AccountStoreTests
                 .Cast<FileSystemAccessRule>();
             Assert.Contains(before, r => r.IdentityReference.Value == authUsers.Value);
 
-            // The app runs this at startup, before any login.
+            // The app runs this at startup, before any login or vault handle.
+            created.Vault.Lock();
             AccountStore.ProtectUserFolders(baseDir);
 
             var security = info.GetAccessControl();
@@ -138,19 +152,34 @@ public class AccountStoreTests
     {
         if (!OperatingSystem.IsWindows()) return;
         var baseDir = TempDir();
+        CreatedAccount? created = null;
         try
         {
-            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             SetWideDirectoryAcl(created.Account.FolderPath);
             Assert.True(HasAuthUsersRule(created.Account.FolderPath));
+            created.Vault.Lock();
 
-            Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Alice", "wrong passphrase"));
+            var wrong = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Alice", "wrong passphrase"));
+            Assert.Contains("Wrong passphrase", wrong.Message);
             Assert.True(HasAuthUsersRule(created.Account.FolderPath));
 
-            AccountStore.Login(baseDir, "Alice", "alice passphrase");
-            Assert.False(HasAuthUsersRule(created.Account.FolderPath));
+            using (var opened = AccountStore.Login(baseDir, "Alice", "alice passphrase"))
+            {
+                Assert.False(HasAuthUsersRule(created.Account.FolderPath));
+                Assert.False(HasAuthUsersRule(Path.Combine(created.Account.FolderPath, "kestrel.vault")));
+            }
+            // The handle-based repair also tightened the vault and lock files.
+            Assert.DoesNotContain(
+                new FileInfo(Path.Combine(created.Account.FolderPath, "kestrel.vault")).GetAccessControl()
+                    .GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>(),
+                r => r.IdentityReference.Value == AuthUsersSid().Value);
         }
-        finally { Directory.Delete(baseDir, true); }
+        finally
+        {
+            created?.Vault.Lock();
+            Directory.Delete(baseDir, true);
+        }
     }
 
     [Fact]
@@ -160,7 +189,7 @@ public class AccountStoreTests
         var baseDir = TempDir();
         try
         {
-            AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             var unrelated = Path.Combine(baseDir, "Not A Kestrel User");
             Directory.CreateDirectory(unrelated);
             SetWideDirectoryAcl(unrelated);
@@ -181,7 +210,7 @@ public class AccountStoreTests
         var outside = TempDir();
         try
         {
-            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             SetWideDirectoryAcl(created.Account.FolderPath);
             SetWideDirectoryAcl(outside);
             var link = Path.Combine(created.Account.FolderPath, "media-link");
@@ -203,6 +232,7 @@ public class AccountStoreTests
             }
             Assert.True(HasAuthUsersRule(outside));
 
+            created.Vault.Lock();
             AccountStore.ProtectUserFolders(baseDir);
 
             Assert.False(HasAuthUsersRule(created.Account.FolderPath));
@@ -222,23 +252,75 @@ public class AccountStoreTests
         var baseDir = TempDir();
         try
         {
-            AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
-            AccountStore.CreateAccount(baseDir, "Bob", "bob passphrase", memoryKb: 4096, iterations: 1);
+            using var createdAlice = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var createdBob = AccountStore.CreateAccount(baseDir, "Bob", "bob passphrase", memoryKb: 4096, iterations: 1);
+            createdAlice.Vault.Lock();
+            createdBob.Vault.Lock();
 
-            var alice = AccountStore.Login(baseDir, "Alice", "alice passphrase");
-            Assert.Equal("Alice", alice.Store.Account!.Name);
-            Assert.Equal(Path.Combine(baseDir, "Alice"), alice.Account.FolderPath);
-
-            var bob = AccountStore.Login(baseDir, "bob", "bob passphrase");
-            Assert.Equal("Bob", bob.Store.Account!.Name);
-            Assert.Equal(Path.Combine(baseDir, "bob"), bob.Account.FolderPath);
-
-            Assert.NotEqual(alice.Store.Account.UserId, bob.Store.Account.UserId);
+            using (var alice = AccountStore.Login(baseDir, "Alice", "alice passphrase"))
+            using (var bob = AccountStore.Login(baseDir, "bob", "bob passphrase"))
+            {
+                // Two different users can be open in two windows at the same time.
+                Assert.Equal("Alice", alice.Store.Account!.Name);
+                Assert.Equal(Path.Combine(baseDir, "Alice"), alice.Account.FolderPath);
+                Assert.Equal("Bob", bob.Store.Account!.Name);
+                Assert.Equal(Path.Combine(baseDir, "bob"), bob.Account.FolderPath);
+                Assert.NotEqual(alice.Store.Account.UserId, bob.Store.Account.UserId);
+            }
 
             var wrong = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Alice", "bob passphrase"));
             Assert.Contains("Wrong passphrase", wrong.Message);
         }
         finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void Open_user_cannot_be_opened_or_recreated_by_another_window()
+    {
+        var baseDir = TempDir();
+        CreatedAccount? created = null;
+        try
+        {
+            created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var path = Path.Combine(created.Account.FolderPath, "kestrel.vault");
+            var before = ReadVaultFile(path);
+
+            // Another program with the same Windows user rights cannot write,
+            // delete or replace the vault while this session holds it open.
+            var other = path + ".other";
+            File.WriteAllText(other, "other");
+            try
+            {
+                Assert.Throws<IOException>(() => File.WriteAllText(path, "tampered"));
+                Assert.Throws<IOException>(() => File.Delete(path));
+                var move = Record.Exception(() => File.Move(other, path, overwrite: true));
+                Assert.True(move is IOException or UnauthorizedAccessException, move?.GetType().Name ?? "no error");
+            }
+            finally { if (File.Exists(other)) File.Delete(other); }
+
+            var login = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Alice", "alice passphrase"));
+            Assert.Contains("another Kestrel window", login.Message);
+            var upper = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "ALICE", "alice passphrase"));
+            Assert.Contains("another Kestrel window", upper.Message);
+            var again = Assert.Throws<InvalidOperationException>(() =>
+                AccountStore.CreateAccount(baseDir, "alice", "new passphrase", memoryKb: 4096, iterations: 1));
+            Assert.Contains("already exists", again.Message);
+
+            // The vault file is unchanged and the open session still has its data.
+            Assert.Equal(before, ReadVaultFile(path));
+            Assert.Equal("Alice", created.Store.Account!.Name);
+
+            // Lock releases the user for a new login.
+            created.Vault.Lock();
+            using var opened = AccountStore.Login(baseDir, "alice", "alice passphrase");
+            Assert.Equal("Alice", opened.Store.Account!.Name);
+            Assert.Equal(before, ReadVaultFile(path));
+        }
+        finally
+        {
+            created?.Vault.Lock();
+            Directory.Delete(baseDir, true);
+        }
     }
 
     [Fact]
@@ -260,8 +342,8 @@ public class AccountStoreTests
         var baseDir = TempDir();
         try
         {
-            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
-            var json = File.ReadAllText(Path.Combine(baseDir, "Alice", "kestrel.vault"));
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var json = ReadVaultFile(Path.Combine(baseDir, "Alice", "kestrel.vault"));
             var header = JsonSerializer.Deserialize<VaultFile>(json)!;
             Assert.Equal(2, header.Version);
             Assert.Equal("", header.DpapiKey);
@@ -275,7 +357,7 @@ public class AccountStoreTests
         var baseDir = TempDir();
         try
         {
-            AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
             var ex = Assert.Throws<InvalidOperationException>(() =>
                 AccountStore.CreateAccount(baseDir, "alice", "another passphrase", memoryKb: 4096, iterations: 1));
             Assert.Contains("already exists", ex.Message);
@@ -330,28 +412,44 @@ public class AccountStoreTests
             CreateLegacyV1Vault(legacyPath, "old passphrase", "Old User");
             File.WriteAllText(Path.Combine(baseDir, "settings.json"), "{\"RelayUrl\":\"example.onion:8422\"}");
 
+            var newDir = Path.Combine(baseDir, "Old User");
+
             // Wrong typed username with the right passphrase does not move anything.
             var wrongName = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Alice", "old passphrase"));
             Assert.Contains("No user with this name", wrongName.Message);
             Assert.True(File.Exists(legacyPath));
+            Assert.False(Directory.Exists(newDir));
 
             // Wrong passphrase does not move anything either.
-            Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Old User", "wrong passphrase"));
+            var wrongPass = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Old User", "wrong passphrase"));
+            Assert.Contains("Wrong passphrase", wrongPass.Message);
             Assert.True(File.Exists(legacyPath));
+            Assert.False(Directory.Exists(newDir));
 
-            var opened = AccountStore.Login(baseDir, "Old User", "old passphrase");
-            Assert.Equal("Old User", opened.Store.Account!.Name);
-            var newDir = Path.Combine(baseDir, "Old User");
-            Assert.Equal(newDir, opened.Account.FolderPath);
-            Assert.False(File.Exists(legacyPath));
-            Assert.True(File.Exists(Path.Combine(newDir, "kestrel.vault")));
-            Assert.True(File.Exists(Path.Combine(newDir, "settings.json")));
-            Assert.Equal(2, opened.Vault.Header.Version);
-            Assert.Equal("", opened.Vault.Header.DpapiKey);
+            string beforeOpen;
+            using (var opened = AccountStore.Login(baseDir, "Old User", "old passphrase"))
+            {
+                Assert.Equal("Old User", opened.Store.Account!.Name);
+                Assert.Equal(newDir, opened.Account.FolderPath);
+                Assert.False(File.Exists(legacyPath));
+                Assert.True(File.Exists(Path.Combine(newDir, "kestrel.vault")));
+                Assert.True(File.Exists(Path.Combine(newDir, "settings.json")));
+                Assert.Equal(2, opened.Vault.Header.Version);
+                Assert.Equal("", opened.Vault.Header.DpapiKey);
+                Assert.True(File.Exists(Path.Combine(newDir, AccountStore.LockFileName)));
 
-            // It works again from the username folder.
-            var again = AccountStore.Login(baseDir, "Old User", "old passphrase");
-            Assert.Equal("Old User", again.Store.Account!.Name);
+                // Another window cannot open the user while this window holds it.
+                var busy = Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Old User", "old passphrase"));
+                Assert.Contains("another Kestrel window", busy.Message);
+                beforeOpen = ReadVaultFile(Path.Combine(newDir, "kestrel.vault"));
+            }
+
+            // Then it works again from the username folder, without a rewrite.
+            using (var again = AccountStore.Login(baseDir, "Old User", "old passphrase"))
+            {
+                Assert.Equal("Old User", again.Store.Account!.Name);
+                Assert.Equal(beforeOpen, ReadVaultFile(Path.Combine(newDir, "kestrel.vault")));
+            }
         }
         finally { Directory.Delete(baseDir, true); }
     }

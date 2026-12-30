@@ -15,19 +15,21 @@ public sealed class LocalAccount
 }
 
 /// <summary>A new Kestrel user with its unlocked vault and empty store.</summary>
-public sealed class CreatedAccount
+public sealed class CreatedAccount : IDisposable
 {
     public required LocalAccount Account { get; init; }
     public required Vault Vault { get; init; }
     public required StoreData Store { get; init; }
+    public void Dispose() => Vault.Dispose();
 }
 
 /// <summary>A Kestrel user after a successful login.</summary>
-public sealed class OpenedAccount
+public sealed class OpenedAccount : IDisposable
 {
     public required LocalAccount Account { get; init; }
     public required Vault Vault { get; init; }
     public required StoreData Store { get; init; }
+    public void Dispose() => Vault.Dispose();
 }
 
 /// <summary>
@@ -38,6 +40,7 @@ public sealed class OpenedAccount
 public static class AccountStore
 {
     public const string VaultFileName = "kestrel.vault";
+    public const string LockFileName = "kestrel.lock";
     public const string SettingsFileName = "settings.json";
 
     public static string AccountFolder(string baseDataDir, string userName)
@@ -102,18 +105,30 @@ public static class AccountStore
 
         Directory.CreateDirectory(dir);
         ProtectAccountFolder(dir);
-        var vault = new Vault(vaultPath);
-        var account = AccountFactory.NewAccount(name);
-        var store = new StoreData { Account = account };
-        vault.Create(passphrase, Bytes.Random(32), memoryKb, iterations, parallelism);
-        vault.SaveStoreJson(JsonSerializer.Serialize(store));
-
-        return new CreatedAccount
+        var vault = new Vault(vaultPath, Path.Combine(dir, LockFileName));
+        try
         {
-            Account = new LocalAccount { Name = name, FolderPath = dir },
-            Vault = vault,
-            Store = store,
-        };
+            vault.AcquireSessionLock();
+            // Check again under the lock. Another window may have made the user.
+            if (File.Exists(vaultPath))
+                throw new InvalidOperationException("This user already exists. Use Login.");
+            var account = AccountFactory.NewAccount(name);
+            var store = new StoreData { Account = account };
+            vault.Create(passphrase, Bytes.Random(32), memoryKb, iterations, parallelism);
+            vault.SaveStoreJson(JsonSerializer.Serialize(store));
+
+            return new CreatedAccount
+            {
+                Account = new LocalAccount { Name = name, FolderPath = dir },
+                Vault = vault,
+                Store = store,
+            };
+        }
+        catch
+        {
+            vault.Lock();
+            throw;
+        }
     }
 
     /// <summary>
@@ -129,40 +144,80 @@ public static class AccountStore
 
         var dir = Path.Combine(baseDataDir, name);
         var vaultPath = Path.Combine(dir, VaultFileName);
+        var lockPath = Path.Combine(dir, LockFileName);
         if (File.Exists(vaultPath))
         {
-            var vault = OpenAndUpgrade(vaultPath, passphrase);
-            var store = ReadStore(vault);
-            // Repair the folder only after the passphrase is correct.
-            ProtectAccountFolder(dir);
-            return new OpenedAccount
+            var vault = OpenAndUpgrade(vaultPath, passphrase, lockPath);
+            try
             {
-                Account = new LocalAccount { Name = name, FolderPath = dir },
-                Vault = vault,
-                Store = store,
-            };
+                var store = ReadStore(vault);
+                // Repair the folder only after the passphrase is correct.
+                ProtectAccountFolder(dir, vault: vault);
+                return new OpenedAccount
+                {
+                    Account = new LocalAccount { Name = name, FolderPath = dir },
+                    Vault = vault,
+                    Store = store,
+                };
+            }
+            catch
+            {
+                vault.Lock();
+                throw;
+            }
         }
 
         var legacyPath = Path.Combine(baseDataDir, VaultFileName);
         if (File.Exists(legacyPath))
         {
-            Vault? legacyVault = null;
             try
             {
-                legacyVault = new Vault(legacyPath);
-                legacyVault.Unlock(passphrase);
-                var legacyStore = ReadStore(legacyVault);
-                var storedName = (legacyStore.Account!.Name ?? "").Trim();
+                // Check the old root vault first without making folders or taking the lock.
+                string storedName = "";
+                var probe = new Vault(legacyPath);
+                try
+                {
+                    probe.UnlockForCheck(passphrase);
+                    var probeStore = ReadStore(probe);
+                    storedName = (probeStore.Account!.Name ?? "").Trim();
+                }
+                finally
+                {
+                    probe.Lock();
+                }
                 if (!string.Equals(storedName, name, StringComparison.OrdinalIgnoreCase))
                     throw new VaultException("No user with this name exists on this computer. Check the username or click Create new user.");
-                if (legacyVault.Header.Version < 2) legacyVault.UpgradeToPortable(passphrase);
-                MoveLegacyFiles(baseDataDir, dir, legacyVault);
-                return new OpenedAccount
+
+                Directory.CreateDirectory(dir);
+                ProtectAccountFolder(dir);
+                var legacyVault = new Vault(legacyPath, lockPath);
+                try
                 {
-                    Account = new LocalAccount { Name = storedName.Length > 0 ? storedName : name, FolderPath = dir },
-                    Vault = legacyVault,
-                    Store = legacyStore,
-                };
+                    // Another window may have moved the old vault while we checked it.
+                    if (!File.Exists(legacyPath) && File.Exists(vaultPath))
+                    {
+                        legacyVault.Lock();
+                        return Login(baseDataDir, userName, passphrase);
+                    }
+                    legacyVault.Unlock(passphrase);
+                    var legacyStore = ReadStore(legacyVault);
+                    var lockedName = (legacyStore.Account!.Name ?? "").Trim();
+                    if (!string.Equals(lockedName, name, StringComparison.OrdinalIgnoreCase))
+                        throw new VaultException("No user with this name exists on this computer. Check the username or click Create new user.");
+                    if (legacyVault.Header.Version < 2) legacyVault.UpgradeToPortable(passphrase);
+                    MoveLegacyFiles(baseDataDir, dir, legacyVault);
+                    return new OpenedAccount
+                    {
+                        Account = new LocalAccount { Name = storedName.Length > 0 ? storedName : name, FolderPath = dir },
+                        Vault = legacyVault,
+                        Store = legacyStore,
+                    };
+                }
+                catch
+                {
+                    legacyVault.Lock();
+                    throw;
+                }
             }
             catch (VaultException)
             {
@@ -177,12 +232,20 @@ public static class AccountStore
         throw new VaultException("No user with this name exists on this computer. Check the username or click Create new user.");
     }
 
-    private static Vault OpenAndUpgrade(string vaultPath, string passphrase)
+    private static Vault OpenAndUpgrade(string vaultPath, string passphrase, string lockPath)
     {
-        var vault = new Vault(vaultPath);
-        vault.Unlock(passphrase);
-        if (vault.Header.Version < 2) vault.UpgradeToPortable(passphrase);
-        return vault;
+        var vault = new Vault(vaultPath, lockPath);
+        try
+        {
+            vault.Unlock(passphrase);
+            if (vault.Header.Version < 2) vault.UpgradeToPortable(passphrase);
+            return vault;
+        }
+        catch
+        {
+            vault.Lock();
+            throw;
+        }
     }
 
     private static StoreData ReadStore(Vault vault)
@@ -195,16 +258,21 @@ public static class AccountStore
 
     private static bool LegacyVaultMatches(string legacyPath, string name, string passphrase)
     {
+        Vault? vault = null;
         try
         {
-            var vault = new Vault(legacyPath);
-            vault.Unlock(passphrase);
+            vault = new Vault(legacyPath);
+            vault.UnlockForCheck(passphrase);
             var store = ReadStore(vault);
             return string.Equals((store.Account!.Name ?? "").Trim(), name, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
             return false;
+        }
+        finally
+        {
+            vault?.Lock();
         }
     }
 
@@ -217,7 +285,7 @@ public static class AccountStore
         var newSettings = Path.Combine(dir, SettingsFileName);
         if (File.Exists(legacySettings) && !File.Exists(newSettings))
             File.Move(legacySettings, newSettings);
-        ProtectAccountFolder(dir, includeChildren: true);
+        ProtectAccountFolder(dir, includeChildren: true, vault: unlockedVault);
     }
 
     private static readonly SecurityIdentifier AuthenticatedUsersSid =
@@ -261,7 +329,7 @@ public static class AccountStore
     /// vault, settings or media. An old folder gets the new ACL when the app
     /// starts or when its owner logs in after an upgrade.
     /// </summary>
-    private static void ProtectAccountFolder(string dir, bool includeChildren = false)
+    private static void ProtectAccountFolder(string dir, bool includeChildren = false, Vault? vault = null)
     {
         try
         {
@@ -272,7 +340,7 @@ public static class AccountStore
             if (owner is null) return;
             if (!includeChildren && HasPrivateAcl(info, owner)) return;
             info.SetAccessControl(NewDirectorySecurity(owner));
-            ApplyToChildren(dir, owner);
+            ApplyToChildren(dir, owner, vault);
         }
         catch
         {
@@ -293,7 +361,7 @@ public static class AccountStore
         }
     }
 
-    private static void ApplyToChildren(string root, SecurityIdentifier owner)
+    private static void ApplyToChildren(string root, SecurityIdentifier owner, Vault? vault = null)
     {
         var pending = new Stack<string>();
         pending.Push(root);
@@ -314,6 +382,12 @@ public static class AccountStore
                     {
                         new DirectoryInfo(entry).SetAccessControl(NewDirectorySecurity(owner));
                         pending.Push(entry);
+                    }
+                    else if (vault is not null && vault.IsLockedFile(entry) &&
+                             vault.TrySetAccessControl(NewFileSecurity(owner)))
+                    {
+                        // Set the ACL through the open handle. A new file open
+                        // is blocked by the session lock on these files.
                     }
                     else
                     {

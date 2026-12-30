@@ -65,6 +65,7 @@ public class ProfileAvatarTests
 
         public void Dispose()
         {
+            Vault.Lock();
             Relay.Dispose();
             try { Directory.Delete(Dir, true); } catch { /* best effort */ }
         }

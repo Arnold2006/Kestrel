@@ -1,3 +1,4 @@
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -27,48 +28,200 @@ public sealed class VaultFile
 /// version 1 vaults also used a Windows DPAPI key; they still open for that
 /// user and are upgraded to version 2 after a successful unlock.
 /// </summary>
-public sealed class Vault
+public sealed class Vault : IDisposable
 {
     public string Path { get; private set; }
     public VaultFile Header { get; private set; } = new();
+    private readonly string _lockPath;
+    private FileStream? _sessionLock;
+    private FileStream? _vaultHandle;
     private byte[]? _dataKey;
 
-    public Vault(string path)
+    public Vault(string path) : this(path, null) { }
+
+    /// <summary>Open a vault and put its account lock in the given lock file.</summary>
+    internal Vault(string path, string? lockPath)
     {
         Path = path;
+        var dir = System.IO.Path.GetDirectoryName(path) ?? "";
+        _lockPath = string.IsNullOrWhiteSpace(lockPath)
+            ? System.IO.Path.Combine(dir, "kestrel.lock")
+            : lockPath;
     }
 
     public bool Exists => File.Exists(Path);
 
+    public void Dispose() => Lock();
+
+    private string TempPath => Path + ".tmp";
+
+    internal bool IsLockedFile(string path) =>
+        string.Equals(path, Path, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(path, _lockPath, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Set the private ACL through the open vault and lock handles. A new
+    /// FileInfo.SetAccessControl open is denied by the session handles.
+    /// </summary>
+    internal bool TrySetAccessControl(FileSecurity security)
+    {
+        lock (this)
+        {
+            var applied = false;
+            if (_vaultHandle is not null)
+            {
+                try { _vaultHandle.SetAccessControl(security); applied = true; } catch { /* try the lock handle too */ }
+            }
+            if (_sessionLock is not null)
+            {
+                try { _sessionLock.SetAccessControl(security); applied = true; } catch { /* best effort */ }
+            }
+            return applied;
+        }
+    }
+
+    /// <summary>
+    /// Take the private lock file for this Kestrel user. Only one Kestrel
+    /// window can hold it. The handle stays open until Lock, Dispose or the
+    /// process exits. The vault file itself is kept open with FileShare.Read
+    /// while the account is unlocked, so no other process can write, delete or
+    /// rename it.
+    /// </summary>
+    internal void AcquireSessionLock()
+    {
+        lock (this)
+        {
+            if (_sessionLock is not null) return;
+            var dir = System.IO.Path.GetDirectoryName(_lockPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            try
+            {
+                _sessionLock = new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                    FileShare.None, 1, FileOptions.None);
+            }
+            catch (IOException ex) when (IsSharingViolation(ex))
+            {
+                throw new VaultException("This user is open in another Kestrel window. Close the other window and try again.");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new VaultException("Kestrel cannot lock this user folder. Check the folder permissions and try again.");
+            }
+            catch (IOException)
+            {
+                throw new VaultException("Kestrel cannot use the lock file in this user folder. Check the folder and the disk.");
+            }
+        }
+    }
+
+    private FileStream OpenVaultHandle(FileMode mode)
+    {
+        var dir = System.IO.Path.GetDirectoryName(Path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        try
+        {
+            // Read and write through this handle. Other opens can read only;
+            // write, delete and rename fail while the session is open.
+            return new FileStream(Path, mode, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.None);
+        }
+        catch (IOException ex) when (IsSharingViolation(ex))
+        {
+            throw new VaultException("This user is open in another Kestrel window or program. Close it and try again.");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw new VaultException("Kestrel cannot open the account file. Check the folder permissions and try again.");
+        }
+        catch (FileNotFoundException)
+        {
+            throw new VaultException("No account on this computer.");
+        }
+        catch (IOException)
+        {
+            throw new VaultException("Kestrel cannot open the account file. Check the folder and the disk.");
+        }
+    }
+
+    private static bool IsSharingViolation(IOException ex)
+    {
+        var code = ex.HResult & 0xFFFF;
+        return code == 32 || code == 33; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    }
+
+    private void ReleaseVaultHandle()
+    {
+        var handle = _vaultHandle;
+        _vaultHandle = null;
+        try { handle?.Dispose(); } catch { /* the file is unlocked when the handle closes */ }
+    }
+
+    private void ReleaseSessionLock()
+    {
+        var handle = _sessionLock;
+        _sessionLock = null;
+        try { handle?.Dispose(); } catch { /* the lock is released when the handle closes */ }
+    }
+
     /// <summary>Move an unlocked vault file to a new path and keep using it there.</summary>
     public void MoveTo(string newPath)
     {
-        if (_dataKey is null) throw new VaultException("Account is locked.");
-        if (string.Equals(Path, newPath, StringComparison.OrdinalIgnoreCase)) return;
-        var dir = System.IO.Path.GetDirectoryName(newPath);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.Move(Path, newPath, overwrite: false);
-        Path = newPath;
+        lock (this)
+        {
+            if (_dataKey is null || _sessionLock is null) throw new VaultException("Account is locked.");
+            if (string.Equals(Path, newPath, StringComparison.OrdinalIgnoreCase)) return;
+            var dir = System.IO.Path.GetDirectoryName(newPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            // Windows cannot move a file that this process holds open without
+            // delete sharing. The account lock file stays held during the move.
+            ReleaseVaultHandle();
+            try
+            {
+                File.Move(Path, newPath, overwrite: false);
+            }
+            catch
+            {
+                try { _vaultHandle = OpenVaultHandle(FileMode.Open); } catch { /* keep the original error */ }
+                throw;
+            }
+            Path = newPath;
+            _vaultHandle = OpenVaultHandle(FileMode.Open);
+        }
     }
 
-    /// <summary>Create a new version 2 vault, overwriting any old vault at the path.</summary>
+    /// <summary>Create a new version 2 vault at the path. Fails if another session holds this user.</summary>
     public void Create(string passphrase, byte[] dataKey, int memoryKb = 65536, int iterations = 3, int parallelism = 1)
     {
         if (string.IsNullOrEmpty(passphrase)) throw new ArgumentException("Passphrase is empty.");
         if (dataKey.Length != 32) throw new ArgumentException("Bad data key.");
-        var saltBytes = Bytes.Random(32);
-
-        Header = new VaultFile
+        lock (this)
         {
-            Version = 2,
-            MemoryKb = memoryKb,
-            Iterations = iterations,
-            Parallelism = parallelism,
-            Salt = Convert.ToBase64String(saltBytes),
-            DpapiKey = "",
-            Cipher = "",
-        };
-        _dataKey = DerivePassphraseKey(passphrase, saltBytes, Header, "KestrelVaultV2");
+            bool acquiredHere = _sessionLock is null;
+            AcquireSessionLock();
+            try
+            {
+                var saltBytes = Bytes.Random(32);
+                Header = new VaultFile
+                {
+                    Version = 2,
+                    MemoryKb = memoryKb,
+                    Iterations = iterations,
+                    Parallelism = parallelism,
+                    Salt = Convert.ToBase64String(saltBytes),
+                    DpapiKey = "",
+                    Cipher = "",
+                };
+                _dataKey = DerivePassphraseKey(passphrase, saltBytes, Header, "KestrelVaultV2");
+            }
+            catch
+            {
+                if (acquiredHere)
+                {
+                    ReleaseVaultHandle();
+                    ReleaseSessionLock();
+                }
+                throw;
+            }
+        }
     }
 
     private static byte[] DerivePassphraseKey(string passphrase, byte[] salt, VaultFile header, string info)
@@ -103,11 +256,113 @@ public sealed class Vault
     /// <summary>Unlock with the passphrase. Throws VaultException on failure.</summary>
     public void Unlock(string passphrase)
     {
-        if (!Exists) throw new VaultException("No account on this computer.");
+        UnlockCore(passphrase, takeSessionLock: true);
+    }
+
+    /// <summary>
+    /// Check an old root vault before it moves into a user folder. This takes
+    /// no session lock and makes no files. It must not save changes.
+    /// </summary>
+    internal void UnlockForCheck(string passphrase)
+    {
+        UnlockCore(passphrase, takeSessionLock: false);
+    }
+
+    private void UnlockCore(string passphrase, bool takeSessionLock)
+    {
+        lock (this)
+        {
+            if (!Exists) throw new VaultException("No account on this computer.");
+            bool acquiredLockHere = false;
+            bool openedVaultHere = false;
+            try
+            {
+                if (takeSessionLock)
+                {
+                    if (_sessionLock is null)
+                    {
+                        AcquireSessionLock();
+                        acquiredLockHere = true;
+                    }
+                    if (_vaultHandle is null)
+                    {
+                        _vaultHandle = OpenVaultHandle(FileMode.Open);
+                        openedVaultHere = true;
+                    }
+                }
+
+                string text = takeSessionLock ? ReadVaultText(_vaultHandle!) : File.ReadAllText(Path);
+                VaultFile header;
+                byte[] key;
+                try
+                {
+                    (header, key) = DecodeAndVerify(text, passphrase);
+                }
+                catch (VaultException) when (takeSessionLock)
+                {
+                    if (!TryRecoverTemp(passphrase, out var recoveredHeader, out var recoveredKey, out var recoveredText))
+                        throw;
+                    // The main file was cut off during a save. Write the complete
+                    // temp copy back through the locked handle.
+                    _vaultHandle!.Position = 0;
+                    _vaultHandle.SetLength(0);
+                    var bytes = Encoding.UTF8.GetBytes(recoveredText!);
+                    _vaultHandle.Write(bytes, 0, bytes.Length);
+                    _vaultHandle.Flush(flushToDisk: true);
+                    TryDeleteFile(TempPath);
+                    header = recoveredHeader!;
+                    key = recoveredKey!;
+                }
+
+                _dataKey = key;
+                Header = header;
+                if (takeSessionLock) TryDeleteFile(TempPath);
+            }
+            catch
+            {
+                if (openedVaultHere) ReleaseVaultHandle();
+                if (acquiredLockHere) ReleaseSessionLock();
+                throw;
+            }
+        }
+    }
+
+    private static string ReadVaultText(FileStream handle)
+    {
+        handle.Position = 0;
+        using var reader = new StreamReader(handle, Encoding.UTF8, detectEncodingFromByteOrderMarks: true,
+            bufferSize: 4096, leaveOpen: true);
+        return reader.ReadToEnd();
+    }
+
+    private bool TryRecoverTemp(string passphrase, out VaultFile? header, out byte[]? key, out string? text)
+    {
+        header = null;
+        key = null;
+        text = null;
+        try
+        {
+            if (!File.Exists(TempPath)) return false;
+            var tmp = File.ReadAllText(TempPath);
+            (header, key) = DecodeAndVerify(tmp, passphrase);
+            text = tmp;
+            return true;
+        }
+        catch
+        {
+            header = null;
+            key = null;
+            text = null;
+            return false;
+        }
+    }
+
+    private static (VaultFile Header, byte[] Key) DecodeAndVerify(string text, string passphrase)
+    {
         VaultFile header;
         try
         {
-            header = JsonSerializer.Deserialize<VaultFile>(File.ReadAllText(Path)) ?? throw new VaultException("Account file is damaged.");
+            header = JsonSerializer.Deserialize<VaultFile>(text) ?? throw new VaultException("Account file is damaged.");
         }
         catch (VaultException) { throw; }
         catch { throw new VaultException("Account file is damaged."); }
@@ -145,23 +400,24 @@ public sealed class Vault
         }
 
         // Check the passphrase by decrypting the stored cipher.
-        if (string.IsNullOrEmpty(header.Cipher))
+        if (!string.IsNullOrEmpty(header.Cipher))
         {
-            _dataKey = key;
-            Header = header;
-            return;
+            try
+            {
+                var blob = Convert.FromBase64String(header.Cipher);
+                _ = SodiumBox.Open(key, blob, AadFor(header));
+            }
+            catch
+            {
+                throw new VaultException("Wrong passphrase.");
+            }
         }
-        try
-        {
-            var blob = Convert.FromBase64String(header.Cipher);
-            _ = SodiumBox.Open(key, blob, AadFor(header));
-        }
-        catch
-        {
-            throw new VaultException("Wrong passphrase.");
-        }
-        _dataKey = key;
-        Header = header;
+        return (header, key);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
     }
 
     private static byte[] AadFor(VaultFile header)
@@ -224,19 +480,43 @@ public sealed class Vault
 
     public void SaveStoreJson(string json)
     {
-        if (_dataKey is null) throw new VaultException("Account is locked.");
-        var blob = SodiumBox.Seal(_dataKey, Encoding.UTF8.GetBytes(json), AadFor(Header));
-        Header.Cipher = Convert.ToBase64String(blob);
-        var dir = System.IO.Path.GetDirectoryName(Path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        var tmp = Path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(Header));
-        File.Move(tmp, Path, overwrite: true);
+        lock (this)
+        {
+            if (_dataKey is null) throw new VaultException("Account is locked.");
+            if (_sessionLock is null) throw new VaultException("Open the account before saving.");
+            var blob = SodiumBox.Seal(_dataKey, Encoding.UTF8.GetBytes(json), AadFor(Header));
+            Header.Cipher = Convert.ToBase64String(blob);
+            var dir = System.IO.Path.GetDirectoryName(Path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Header));
+            var tmp = TempPath;
+
+            // Write a complete copy first, then copy it into the vault file that
+            // this session keeps open. If Kestrel stops during the copy, the
+            // next unlock reads the complete temp copy back.
+            using (var tmpStream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None,
+                4096, FileOptions.WriteThrough))
+            {
+                tmpStream.Write(bytes, 0, bytes.Length);
+                tmpStream.Flush(flushToDisk: true);
+            }
+            if (_vaultHandle is null) _vaultHandle = OpenVaultHandle(FileMode.Create);
+            _vaultHandle.Position = 0;
+            _vaultHandle.SetLength(0);
+            _vaultHandle.Write(bytes, 0, bytes.Length);
+            _vaultHandle.Flush(flushToDisk: true);
+            TryDeleteFile(tmp);
+        }
     }
 
     public void Lock()
     {
-        _dataKey = null;
+        lock (this)
+        {
+            _dataKey = null;
+            ReleaseVaultHandle();
+            ReleaseSessionLock();
+        }
     }
 }
 

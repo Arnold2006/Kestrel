@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$version = "0.9.11"
+$version = "0.9.12"
 $wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
 if (-not (Test-Path $wix)) { throw "WiX tool not found. Run: dotnet tool install --global wix --version 5.*" }
 
@@ -23,6 +23,7 @@ try {
     $msi = Join-Path $dist "Kestrel-$version-x64.msi"
     & $wix build "installer\Product.wxs" -arch x64 -ext WixToolset.UI.wixext -o "$msi"
     if ($LASTEXITCODE -ne 0) { throw "MSI build failed." }
+    & (Join-Path $root "verify-installer.ps1") -MsiPath $msi
     Write-Host "Built $msi"
 }
 finally {

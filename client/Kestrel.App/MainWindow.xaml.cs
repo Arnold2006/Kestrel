@@ -360,6 +360,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            StopSession();
+            StopTor();
             SetError(SetupError, ex.Message);
         }
         finally
@@ -400,10 +402,12 @@ public partial class MainWindow : Window
         }
         catch (VaultException ex)
         {
+            StopSession();
             SetError(UnlockError, ex.Message);
         }
         catch (Exception ex)
         {
+            StopSession();
             SetError(UnlockError, "Could not open the user: " + ex.Message);
         }
         finally
