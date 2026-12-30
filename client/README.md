@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.6-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.7-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.6-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.7-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -197,6 +197,13 @@ The app needs an internet connection.
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
 - Padding: messages are padded to 256-byte buckets.
+- Links: `http://` and `https://` links in text messages are shown as
+  clickable links. Click one to open it in your default browser. Other
+  schemes are shown as plain text.
+- Copy and paste: select text in a message and press Ctrl+C, or right-click
+  and click Copy. Right-click a message and click Copy message to copy all
+  of it, or Select all to select it. Paste into the message box with Ctrl+V,
+  or right-click and click Paste.
 - Images and videos: click the round **+** button, pick a file (up to 500 MB),
   and Kestrel sends it as ordered encrypted chunks. The receiver joins
   the chunks and saves one sealed file `<base>\<username>\media\<id>.kmedia`.
@@ -229,6 +236,8 @@ The app needs an internet connection.
 ## Tests in Kestrel.Core.Tests
 
 - Padding round trip and size buckets.
+- Links: text splits http and https links, trims trailing punctuation,
+  keeps balanced parentheses, and rejects other schemes and bare schemes.
 - Invite code round trip, tampered code rejected.
 - X3DH: both sides get the same secret, wrong recipient gets another
   secret, wrong prekey ID rejected.
