@@ -46,11 +46,33 @@ public static class SodiumBox
     }
 
     /// <summary>Convert Ed25519 keys to X25519 for X3DH.</summary>
-    public static byte[] EdToX25519Secret(byte[] edSecretKey) =>
-        PublicKeyAuth.ConvertEd25519SecretKeyToCurve25519SecretKey(edSecretKey);
+    public static byte[] EdToX25519Secret(byte[] edSecretKey)
+    {
+        if (edSecretKey is null || edSecretKey.Length != 64)
+            throw new KestrelCryptoException("bad key length");
+        try
+        {
+            return PublicKeyAuth.ConvertEd25519SecretKeyToCurve25519SecretKey(edSecretKey);
+        }
+        catch (Exception e)
+        {
+            throw new KestrelCryptoException("bad key", e);
+        }
+    }
 
-    public static byte[] EdToX25519Public(byte[] edPublicKey) =>
-        PublicKeyAuth.ConvertEd25519PublicKeyToCurve25519PublicKey(edPublicKey);
+    public static byte[] EdToX25519Public(byte[] edPublicKey)
+    {
+        if (edPublicKey is null || edPublicKey.Length != 32)
+            throw new KestrelCryptoException("bad key length");
+        try
+        {
+            return PublicKeyAuth.ConvertEd25519PublicKeyToCurve25519PublicKey(edPublicKey);
+        }
+        catch (Exception e)
+        {
+            throw new KestrelCryptoException("bad key", e);
+        }
+    }
 
     /// <summary>X25519 Diffie-Hellman. Fails on low-order points.</summary>
     public static byte[] Dh(byte[] secretKey, byte[] publicKey)

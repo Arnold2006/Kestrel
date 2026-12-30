@@ -303,6 +303,7 @@
                                                            Foreground="{Binding Foreground}" MaxWidth="360"/>
                                                 <StackPanel Orientation="Horizontal" Margin="0,9,0,0">
                                                     <Button Content="{Binding OpenLabel}" Tag="{Binding MediaId}"
+                                                            Visibility="{Binding OpenVisibility}"
                                                             Click="MediaOpen_Click" Style="{StaticResource BubbleButton}"/>
                                                     <Button Content="Save" Tag="{Binding MediaId}" Margin="6,0,0,0"
                                                             Click="MediaSave_Click" Style="{StaticResource BubbleButton}"/>
@@ -328,7 +329,7 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <Button x:Name="MediaButton" Grid.Column="0" Content="+"
-                                    ToolTip="Send an image or a video" Margin="0,0,10,0"
+                                    ToolTip="Send an image, video, ZIP or RAR file" Margin="0,0,10,0"
                                     VerticalAlignment="Center" Style="{StaticResource RoundButton}"
                                     Click="MediaButton_Click" IsEnabled="False"/>
                             <TextBox x:Name="InputBox" Grid.Column="1" MinHeight="40" MaxLength="8000" TextWrapping="Wrap"

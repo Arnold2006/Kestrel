@@ -372,6 +372,38 @@ public class GroupTests
     }
 
     [Fact]
+    public async Task GroupArchiveFileIsSentToAllMembers()
+    {
+        using var s = await MakeGroupAsync();
+        var archive = new byte[MediaLimits.ChunkBytes + 100];
+        new Random(42).NextBytes(archive);
+        archive[0] = (byte)'P'; archive[1] = (byte)'K';
+        var transfer = s.Alice.Messenger.PrepareGroupMedia(s.Group, archive, MediaTypes.FileKind,
+            "pack.zip", "application/zip", "");
+        Assert.Equal(2, transfer.TotalChunks);
+
+        ChatMessage? done = null;
+        while (transfer.SentChunks < transfer.TotalChunks)
+            done = await s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer);
+        Assert.NotNull(done);
+        Assert.Equal("file", done!.Kind);
+        Assert.True(done.IsMedia);
+        Assert.Equal(archive, s.Alice.Media.Read(done.MediaId));
+
+        foreach (var member in new[] { s.Bob, s.Cara })
+        {
+            var got = await member.Messenger.ReceiveAsync();
+            Assert.Empty(got.Messages);
+            var received = Assert.Single(got.GroupMessages);
+            Assert.Equal("file", received.Message.Kind);
+            Assert.Equal("pack.zip", received.Message.FileName);
+            Assert.Equal("application/zip", received.Message.Mime);
+            Assert.True(received.Message.IsMedia);
+            Assert.Equal(archive, member.Media.Read(received.Message.MediaId));
+        }
+    }
+
+    [Fact]
     public async Task GroupImageWaitsWhenAMemberMailboxIsFull()
     {
         using var s = await MakeGroupAsync();

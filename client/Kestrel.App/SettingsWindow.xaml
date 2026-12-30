@@ -10,9 +10,10 @@
             <TextBlock Text="Kestrel server address" Style="{StaticResource FieldLabel}"/>
             <TextBox x:Name="RelayBox" MaxLength="300"/>
             <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,4,0,0"
-                       Text="Ask the person who gave you the server address for this address. Example: http://abcd…xyz.onion:8422"/>
+                       Text="Ask the person who gave you the server address for this address. Example: http://abcd…xyz.onion:8422. Use https:// for any other server address."/>
             <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" FontSize="12" Margin="0,12,0,0"
                        Text="Kestrel connects to the Tor network by itself. It needs an internet connection."/>
+            <TextBlock x:Name="SettingsError" TextWrapping="Wrap" Foreground="#FF6B6B" FontSize="12" Margin="0,10,0,0"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
                 <Button Content="Cancel" Click="CancelButton_Click"/>
                 <Button Content="Save" Margin="8,0,0,0" Style="{StaticResource PrimaryButton}" Click="SaveButton_Click"/>

@@ -23,6 +23,12 @@ public static class X3dh
     public static (X3dhResult Result, byte[] EphemeralSecret) Initiate(
         byte[] ownEdSecret, byte[] ownEdPublic, Invite bob)
     {
+        if (ownEdSecret is null || ownEdSecret.Length != 64 ||
+            ownEdPublic is null || ownEdPublic.Length != 32)
+            throw new KestrelCryptoException("bad identity key");
+        if (bob is null || !Bytes.IsHex32(bob.UserId) ||
+            !Bytes.IsHex32(bob.SignedPreKey) || !Bytes.IsHex32(bob.OneTimePreKey))
+            throw new KestrelCryptoException("bad invite key");
         var ikA = SodiumBox.EdToX25519Secret(ownEdSecret);
         var ikAPub = SodiumBox.EdToX25519Public(ownEdPublic);
         var ikBPub = SodiumBox.EdToX25519Public(Bytes.HexToBytes(bob.UserId));
@@ -58,7 +64,13 @@ public static class X3dh
         byte[] theirIdentityPublic, byte[] theirEphemeralPublic,
         uint signedPreKeyId, uint oneTimePreKeyId)
     {
-        if (theirIdentityPublic.Length != 32 || theirEphemeralPublic.Length != 32)
+        if (ownEdSecret is null || ownEdSecret.Length != 64 ||
+            ownEdPublic is null || ownEdPublic.Length != 32 ||
+            ownSignedPreKeySecret is null || ownSignedPreKeySecret.Length != 32 ||
+            ownOneTimePreKeySecret is null || ownOneTimePreKeySecret.Length != 32)
+            throw new KestrelCryptoException("bad own prekey");
+        if (theirIdentityPublic is null || theirIdentityPublic.Length != 32 ||
+            theirEphemeralPublic is null || theirEphemeralPublic.Length != 32)
             throw new KestrelCryptoException("bad prekey packet");
         if (signedPreKeyId != ownSignedPreKeyId || oneTimePreKeyId != ownOneTimePreKeyId)
             throw new KestrelCryptoException("prekey id does not match");

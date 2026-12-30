@@ -5,11 +5,20 @@ namespace Kestrel.Core.Storage;
 
 public sealed record MediaTypeInfo(string Kind, string Mime);
 
-/// <summary>File types for image and video messages, and limits for one media file.</summary>
+/// <summary>File types for image, video and archive messages, and limits for one media file.</summary>
 public static class MediaTypes
 {
     public const string ImageKind = "image";
     public const string VideoKind = "video";
+    public const string FileKind = "file";
+
+    /// <summary>Title word for a message kind.</summary>
+    public static string DisplayName(string? kind) => kind switch
+    {
+        VideoKind => "Video",
+        FileKind => "File",
+        _ => "Image",
+    };
 
     private static readonly Dictionary<string, MediaTypeInfo> ByExtension = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -28,6 +37,8 @@ public static class MediaTypes
         [".webm"] = new(VideoKind, "video/webm"),
         [".mkv"] = new(VideoKind, "video/x-matroska"),
         [".avi"] = new(VideoKind, "video/x-msvideo"),
+        [".zip"] = new(FileKind, "application/zip"),
+        [".rar"] = new(FileKind, "application/vnd.rar"),
     };
 
     /// <summary>Read the media kind and MIME type from the file extension.</summary>

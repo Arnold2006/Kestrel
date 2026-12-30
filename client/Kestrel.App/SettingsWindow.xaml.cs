@@ -1,4 +1,5 @@
 using System.Windows;
+using Kestrel.Core.Net;
 using Kestrel.Core.Storage;
 
 namespace Kestrel.App;
@@ -17,9 +18,24 @@ public partial class SettingsWindow : Window
 
     private void SaveButton_Click(object sender, RoutedEventArgs e)
     {
+        var url = RelayBox.Text.Trim();
+        if (url.Length > 0)
+        {
+            try
+            {
+                url = RelayClient.NormalizeBaseUrl(url);
+            }
+            catch (ArgumentException ex)
+            {
+                SettingsError.Text = ex.Message;
+                return;
+            }
+        }
+        SettingsError.Text = "";
+        RelayBox.Text = url;
         Result = new AppSettings
         {
-            RelayUrl = RelayBox.Text.Trim(),
+            RelayUrl = url,
         };
         DialogResult = true;
     }

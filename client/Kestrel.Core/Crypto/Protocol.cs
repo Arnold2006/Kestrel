@@ -11,11 +11,11 @@ public sealed class ChatEnvelope
     public string Body { get; set; } = "";
     public long Timestamp { get; set; }
 
-    // Media chunk fields. One image or video is split into ordered chunks.
+    // Media chunk fields. One image, video or archive file is split into ordered chunks.
     public string? TransferId { get; set; }
     public int Index { get; set; }
     public int Total { get; set; }
-    /// <summary>"image" or "video".</summary>
+    /// <summary>"image", "video" or "file".</summary>
     public string? Kind { get; set; }
     public string? FileName { get; set; }
     public string? Mime { get; set; }

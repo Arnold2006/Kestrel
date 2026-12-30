@@ -20,6 +20,23 @@ public sealed class AccountData
     public string OneTimePreKeySecret { get; set; } = "";
     /// <summary>Media ID of the profile picture in this user's sealed media folder. Empty means no picture.</summary>
     public string AvatarId { get; set; } = "";
+    /// <summary>Accepted PreKey headers. A hash is kept while its one-time prekey is accepted.</summary>
+    public List<SeenPreKey> SeenPreKeys { get; set; } = new();
+    /// <summary>One-time prekeys used before the current one, so old invite codes still work.</summary>
+    public List<OldOneTimePreKey> OldOneTimePreKeys { get; set; } = new();
+}
+
+public sealed class SeenPreKey
+{
+    public uint OneTimePreKeyId { get; set; }
+    public string Hash { get; set; } = "";
+}
+
+public sealed class OldOneTimePreKey
+{
+    public uint Id { get; set; }
+    public string Public { get; set; } = "";
+    public string Secret { get; set; } = "";
 }
 
 public sealed class ChatMessage
@@ -27,7 +44,7 @@ public sealed class ChatMessage
     public bool FromMe { get; set; }
     public string Text { get; set; } = "";
     public long Timestamp { get; set; }
-    /// <summary>"text", "image" or "video".</summary>
+    /// <summary>"text", "image", "video" or "file" (ZIP or RAR archive).</summary>
     public string Kind { get; set; } = "text";
     /// <summary>ID of the encrypted media file in the user folder.</summary>
     public string MediaId { get; set; } = "";
@@ -38,7 +55,7 @@ public sealed class ChatMessage
     public string FromUserId { get; set; } = "";
     public string SenderName { get; set; } = "";
 
-    [JsonIgnore] public bool IsMedia => Kind is "image" or "video";
+    [JsonIgnore] public bool IsMedia => Kind is MediaTypes.ImageKind or MediaTypes.VideoKind or MediaTypes.FileKind;
 }
 
 public sealed class Contact
@@ -359,6 +376,94 @@ public sealed class StoreData
 
 public static class AccountFactory
 {
+    public const int MaxOldOneTimePreKeys = 32;
+    public const int MaxSeenPerOneTimePreKey = 256;
+
+    /// <summary>True when this PreKey header was already accepted for this one-time prekey.</summary>
+    public static bool HasSeenPreKey(AccountData account, uint opkId, string hash) =>
+        (account.SeenPreKeys ??= new List<SeenPreKey>())
+            .Any(x => x.OneTimePreKeyId == opkId && string.Equals(x.Hash, hash, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Remember an accepted PreKey header. Hashes stay only while their
+    /// one-time prekey is accepted. When an old prekey is dropped, its hashes
+    /// are dropped in the same step, so no replay can pass.
+    /// </summary>
+    public static void RecordSeenPreKey(AccountData account, uint opkId, string hash)
+    {
+        var seen = account.SeenPreKeys ??= new List<SeenPreKey>();
+        if (!seen.Any(x => x.OneTimePreKeyId == opkId && string.Equals(x.Hash, hash, StringComparison.Ordinal)))
+            seen.Add(new SeenPreKey { OneTimePreKeyId = opkId, Hash = hash });
+        var count = seen.Count(x => x.OneTimePreKeyId == opkId);
+        if (count > MaxSeenPerOneTimePreKey && opkId != account.OneTimePreKeyId)
+        {
+            account.OldOneTimePreKeys?.RemoveAll(k => k.Id == opkId);
+            seen.RemoveAll(x => x.OneTimePreKeyId == opkId);
+        }
+        PruneSeenPreKeys(account);
+    }
+
+    private static void PruneSeenPreKeys(AccountData account)
+    {
+        var old = account.OldOneTimePreKeys ??= new List<OldOneTimePreKey>();
+        var seen = account.SeenPreKeys ??= new List<SeenPreKey>();
+        seen.RemoveAll(x => x.OneTimePreKeyId != account.OneTimePreKeyId &&
+            !old.Any(k => k.Id == x.OneTimePreKeyId));
+    }
+
+    /// <summary>Find the one-time prekey that matches a PreKey packet ID.</summary>
+    public static OldOneTimePreKey? FindOneTimePreKey(AccountData account, uint id)
+    {
+        if (id == account.OneTimePreKeyId)
+        {
+            return new OldOneTimePreKey
+            {
+                Id = account.OneTimePreKeyId,
+                Public = account.OneTimePreKeyPublic,
+                Secret = account.OneTimePreKeySecret,
+            };
+        }
+        return account.OldOneTimePreKeys?.FirstOrDefault(k => k.Id == id);
+    }
+
+    /// <summary>
+    /// Mark a one-time prekey as used. The current key moves to the old list
+    /// and a new key with a new ID is made. An old key stays in the list so
+    /// contacts that have an older invite code can still start a session.
+    /// </summary>
+    public static void ConsumeOneTimePreKey(AccountData account, uint id)
+    {
+        var old = account.OldOneTimePreKeys ??= new List<OldOneTimePreKey>();
+        while (old.Count > MaxOldOneTimePreKeys) old.RemoveAt(0);
+        if (id != account.OneTimePreKeyId)
+        {
+            PruneSeenPreKeys(account);
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(account.OneTimePreKeySecret))
+            old.Add(new OldOneTimePreKey
+            {
+                Id = account.OneTimePreKeyId,
+                Public = account.OneTimePreKeyPublic,
+                Secret = account.OneTimePreKeySecret,
+            });
+        while (old.Count > MaxOldOneTimePreKeys) old.RemoveAt(0);
+
+        var (pub, secret) = SodiumBox.NewExchangeKey();
+        var next = account.OneTimePreKeyId + 1;
+        if (next == 0) next = 1;
+        while (old.Any(k => k.Id == next))
+        {
+            next++;
+            if (next == 0) next = 1;
+        }
+        account.OneTimePreKeyId = next;
+        account.OneTimePreKeyPublic = Bytes.BytesToHex(pub);
+        account.OneTimePreKeySecret = Bytes.BytesToHex(secret);
+        PruneSeenPreKeys(account);
+    }
+
     public static AccountData NewAccount(string name)
     {
         name = (name ?? "").Trim();

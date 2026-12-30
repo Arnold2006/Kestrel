@@ -44,7 +44,7 @@ public partial class MediaViewerWindow : Window
         Theme.UseDarkTitleBar(this);
         _media = media;
         _message = message;
-        var kindText = message.Kind == "video" ? "Video" : "Image";
+        var kindText = MediaTypes.DisplayName(message.Kind);
         Title = $"{kindText} - {message.FileName} - Kestrel";
         // Drag events are reliable even when the mouse leaves the window.
         PositionSlider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => _dragging = true));
@@ -83,7 +83,13 @@ public partial class MediaViewerWindow : Window
             return;
         }
 
-        if (_message.Kind == "image")
+        if (_message.Kind == MediaTypes.FileKind)
+        {
+            ShowMessage("Kestrel cannot show this file here. Use Save to write it to disk.");
+            return;
+        }
+
+        if (_message.Kind == MediaTypes.ImageKind)
         {
             var bitmap = ImageCodec.Decode(bytes);
             if (bitmap is null)

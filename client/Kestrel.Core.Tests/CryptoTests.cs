@@ -78,6 +78,22 @@ public class InviteTests
         Assert.Throws<FormatException>(() => Invite.Parse("hello"));
         Assert.Throws<FormatException>(() => Invite.Parse("kestrel1:notbase64!"));
     }
+
+    [Fact]
+    public void NullFieldsGiveFormatExceptionNotNullReference()
+    {
+        var invite = AccountFactory.MakeInvite(AccountFactory.NewAccount("Alice"));
+        invite.SignedPreKeySig = null!;
+        Assert.Throws<FormatException>(() => invite.Validate());
+
+        var invite2 = AccountFactory.MakeInvite(AccountFactory.NewAccount("Alice"));
+        invite2.SignedPreKey = null!;
+        Assert.Throws<FormatException>(() => invite2.Validate());
+
+        var invite3 = AccountFactory.MakeInvite(AccountFactory.NewAccount("Alice"));
+        invite3.UserId = null!;
+        Assert.Throws<FormatException>(() => invite3.Validate());
+    }
 }
 
 public class X3dhTests
@@ -138,6 +154,20 @@ public class X3dhTests
             Bytes.HexToBytes(bob.OneTimePreKeySecret), bob.OneTimePreKeyId,
             aResult.IdentityPublic, aResult.EphemeralPublic,
             aResult.SignedPreKeyId, aResult.OneTimePreKeyId));
+    }
+
+    [Fact]
+    public void InvalidIdentityKeyIsCryptoException()
+    {
+        var bob = AccountFactory.NewAccount("Bob");
+        var badIdentity = new byte[32];
+        var ephemeral = Bytes.Random(32);
+        var e = Assert.Throws<KestrelCryptoException>(() => X3dh.Respond(
+            Bytes.HexToBytes(bob.EdSecret), Bytes.HexToBytes(bob.UserId),
+            Bytes.HexToBytes(bob.SignedPreKeySecret), bob.PreKeyId,
+            Bytes.HexToBytes(bob.OneTimePreKeySecret), bob.OneTimePreKeyId,
+            badIdentity, ephemeral, bob.PreKeyId, bob.OneTimePreKeyId));
+        Assert.IsType<KestrelCryptoException>(e);
     }
 }
 

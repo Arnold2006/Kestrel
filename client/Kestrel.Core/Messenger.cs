@@ -22,7 +22,7 @@ public sealed record GroupSendResult(ChatMessage Message, int Sent, int Total);
 /// <summary>Online state and last heartbeat time of one contact.</summary>
 public sealed record ContactPresence(bool Online, long? LastSeen);
 
-/// <summary>One prepared outgoing image or video transfer. Send its chunks with
+/// <summary>One prepared outgoing image, video or file transfer. Send its chunks with
 /// <see cref="Messenger.SendNextMediaChunkAsync"/>. The caller can do other work
 /// (for example send a text message) between chunks.</summary>
 public sealed class OutgoingMedia
@@ -47,7 +47,7 @@ public sealed class OutgoingMedia
 /// <summary>
 /// Connects the local store to the relay: sends messages, fetches and
 /// decrypts packets, and sends heartbeats. The relay only sees packets.
-/// Images and videos are split into encrypted chunks, one packet per chunk,
+/// Images, videos and archive files are split into encrypted chunks, one packet per chunk,
 /// and saved encrypted in the user's media folder.
 /// </summary>
 public sealed class Messenger
@@ -132,7 +132,7 @@ public sealed class Messenger
     }
 
     /// <summary>
-    /// Validate one image or video and save it encrypted in the sender's media
+    /// Validate one image, video or archive file and save it encrypted in the sender's media
     /// folder. Call this before the first chunk. It does no network work.
     /// </summary>
     public OutgoingMedia PrepareMedia(Contact contact, byte[] data, string kind, string fileName, string mime,
@@ -143,7 +143,7 @@ public sealed class Messenger
     }
 
     /// <summary>
-    /// Validate one image or video for a group and save it encrypted in the
+    /// Validate one image, video or archive file for a group and save it encrypted in the
     /// sender's media folder. Call it before the first chunk. It does no
     /// network work. Each member gets sealed copies of the chunks.
     /// </summary>
@@ -375,7 +375,7 @@ public sealed class Messenger
     }
 
     /// <summary>
-    /// Send one image or video. The file is saved encrypted in the sender's
+    /// Send one image, video or archive file. The file is saved encrypted in the sender's
     /// media folder first, then sent as ordered encrypted chunks. A finished
     /// message holds only the media details in the vault.
     /// </summary>
@@ -837,13 +837,9 @@ public sealed class Messenger
                 else
                     HandleMessage(parsed, state, ref modified);
             }
-            catch (KestrelCryptoException)
+            catch (Exception)
             {
-                // A damaged or unknown packet is dropped. Other packets still work.
-            }
-            catch (FormatException)
-            {
-                // Same: drop it.
+                // A damaged or hostile packet is dropped. Other packets still work.
             }
         }
 
@@ -877,18 +873,42 @@ public sealed class Messenger
             _pendingMedia.Remove(key);
     }
 
+    private static string PreKeyHeaderHash(ParsedPacket parsed)
+    {
+        var header = new byte[32 + 32 + 4 + 4];
+        Buffer.BlockCopy(parsed.IdentityPublic!, 0, header, 0, 32);
+        Buffer.BlockCopy(parsed.EphemeralPublic!, 0, header, 32, 32);
+        Bytes.WriteUInt32BE(header, 64, parsed.SignedPreKeyId);
+        Bytes.WriteUInt32BE(header, 68, parsed.OneTimePreKeyId);
+        return Bytes.BytesToHex(System.Security.Cryptography.SHA256.HashData(header));
+    }
+
+    private void AcceptPreKey(ParsedPacket parsed, string headerHash)
+    {
+        AccountFactory.ConsumeOneTimePreKey(Account, parsed.OneTimePreKeyId);
+        AccountFactory.RecordSeenPreKey(Account, parsed.OneTimePreKeyId, headerHash);
+    }
+
     private void HandlePreKey(ParsedPacket parsed, ReceiveState state, ref bool modified)
     {
+        var headerHash = PreKeyHeaderHash(parsed);
+        if (AccountFactory.HasSeenPreKey(Account, parsed.OneTimePreKeyId, headerHash))
+            return; // A replayed start packet.
+
         var senderHex = Bytes.BytesToHex(parsed.IdentityPublic!);
         var contact = _store.Contacts.FirstOrDefault(c => c.UserId == senderHex);
+
+        var oneTimeKey = AccountFactory.FindOneTimePreKey(Account, parsed.OneTimePreKeyId);
+        if (oneTimeKey is null || !Bytes.IsHex32(oneTimeKey.Secret))
+            throw new KestrelCryptoException("prekey id does not match");
 
         var x3dh = X3dh.Respond(
             Bytes.HexToBytes(Account.EdSecret),
             Bytes.HexToBytes(Account.UserId),
             Bytes.HexToBytes(Account.SignedPreKeySecret),
             Account.PreKeyId,
-            Bytes.HexToBytes(Account.OneTimePreKeySecret),
-            Account.OneTimePreKeyId,
+            Bytes.HexToBytes(oneTimeKey.Secret),
+            oneTimeKey.Id,
             parsed.IdentityPublic!,
             parsed.EphemeralPublic!,
             parsed.SignedPreKeyId,
@@ -909,6 +929,7 @@ public sealed class Messenger
             {
                 var added = ContactFromRequest(envelope, senderHex);
                 if (added is null) return;
+                AcceptPreKey(parsed, headerHash);
                 added.ProfilePending = true;
                 _store.Contacts.Add(added);
                 state.AddedContacts.Add(added);
@@ -920,6 +941,7 @@ public sealed class Messenger
                 // and show the contact in the list.
                 var fresh = ContactFromRequest(envelope, senderHex);
                 if (fresh is null) return;
+                AcceptPreKey(parsed, headerHash);
                 ApplyInviteToContact(contact, fresh);
                 state.AddedContacts.Add(contact);
                 modified = true;
@@ -928,6 +950,8 @@ public sealed class Messenger
         }
 
         if (contact is null) return; // Unknown sender. Drop it.
+        AcceptPreKey(parsed, headerHash);
+        modified = true;
         // A live send session must stay. When both sides start a session at
         // the same time, keep the new responder session beside the old one and
         // try both when a message arrives.

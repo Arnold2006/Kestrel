@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using Kestrel.Core.Crypto;
 
@@ -99,6 +101,7 @@ public static class AccountStore
             throw new InvalidOperationException("This user already exists. Use Login.");
 
         Directory.CreateDirectory(dir);
+        ProtectAccountFolder(dir);
         var vault = new Vault(vaultPath);
         var account = AccountFactory.NewAccount(name);
         var store = new StoreData { Account = account };
@@ -130,6 +133,8 @@ public static class AccountStore
         {
             var vault = OpenAndUpgrade(vaultPath, passphrase);
             var store = ReadStore(vault);
+            // Repair the folder only after the passphrase is correct.
+            ProtectAccountFolder(dir);
             return new OpenedAccount
             {
                 Account = new LocalAccount { Name = name, FolderPath = dir },
@@ -206,10 +211,175 @@ public static class AccountStore
     private static void MoveLegacyFiles(string baseDataDir, string dir, Vault unlockedVault)
     {
         Directory.CreateDirectory(dir);
+        ProtectAccountFolder(dir);
         unlockedVault.MoveTo(Path.Combine(dir, VaultFileName));
         var legacySettings = Path.Combine(baseDataDir, SettingsFileName);
         var newSettings = Path.Combine(dir, SettingsFileName);
         if (File.Exists(legacySettings) && !File.Exists(newSettings))
             File.Move(legacySettings, newSettings);
+        ProtectAccountFolder(dir, includeChildren: true);
+    }
+
+    private static readonly SecurityIdentifier AuthenticatedUsersSid =
+        new(WellKnownSidType.AuthenticatedUserSid, null);
+
+    /// <summary>
+    /// Tighten every Kestrel user folder in the base folder. A user folder
+    /// holds one kestrel.vault file directly. Junctions and other reparse
+    /// points are skipped, so a planted link cannot make Kestrel change
+    /// another folder outside the base folder. The private access goes to the
+    /// owner of the folder, not to the Windows user who starts the app. Call
+    /// it at app start so an upgrade protects old folders before login.
+    /// </summary>
+    public static void ProtectUserFolders(string baseDataDir)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(baseDataDir) || !Directory.Exists(baseDataDir)) return;
+            foreach (var dir in Directory.GetDirectories(baseDataDir))
+            {
+                try
+                {
+                    var info = new DirectoryInfo(dir);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    var vault = new FileInfo(Path.Combine(dir, VaultFileName));
+                    if (!vault.Exists || (vault.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    ProtectAccountFolder(dir);
+                }
+                catch { /* One folder failed. Try the next. */ }
+            }
+        }
+        catch
+        {
+            // The base folder cannot be listed. Login tries again later.
+        }
+    }
+
+    /// <summary>
+    /// Make a Kestrel user folder private to its Windows owner, plus SYSTEM
+    /// and Administrators. Other Windows users cannot read or change the
+    /// vault, settings or media. An old folder gets the new ACL when the app
+    /// starts or when its owner logs in after an upgrade.
+    /// </summary>
+    private static void ProtectAccountFolder(string dir, bool includeChildren = false)
+    {
+        try
+        {
+            var info = new DirectoryInfo(dir);
+            if (!info.Exists) return;
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0) return;
+            var owner = FolderOwner(info);
+            if (owner is null) return;
+            if (!includeChildren && HasPrivateAcl(info, owner)) return;
+            info.SetAccessControl(NewDirectorySecurity(owner));
+            ApplyToChildren(dir, owner);
+        }
+        catch
+        {
+            // Keep login and user creation working if Windows refuses the ACL change.
+        }
+    }
+
+    private static SecurityIdentifier? FolderOwner(DirectoryInfo info)
+    {
+        try
+        {
+            var security = info.GetAccessControl();
+            return security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void ApplyToChildren(string root, SecurityIdentifier owner)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var parent = pending.Pop();
+            string[] entries;
+            try { entries = Directory.GetFileSystemEntries(parent); }
+            catch { continue; }
+            foreach (var entry in entries)
+            {
+                try
+                {
+                    var attributes = File.GetAttributes(entry);
+                    // Do not follow junctions, symbolic links or other reparse points.
+                    if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((attributes & FileAttributes.Directory) != 0)
+                    {
+                        new DirectoryInfo(entry).SetAccessControl(NewDirectorySecurity(owner));
+                        pending.Push(entry);
+                    }
+                    else
+                    {
+                        new FileInfo(entry).SetAccessControl(NewFileSecurity(owner));
+                    }
+                }
+                catch
+                {
+                    // Keep going. The folder itself is already private.
+                }
+            }
+        }
+    }
+
+    private static bool HasPrivateAcl(DirectoryInfo info, SecurityIdentifier owner)
+    {
+        try
+        {
+            var security = info.GetAccessControl();
+            if (!security.AreAccessRulesProtected) return false;
+            var ownerHasFullControl = false;
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow) continue;
+                if (string.Equals(rule.IdentityReference.Value, AuthenticatedUsersSid.Value, StringComparison.OrdinalIgnoreCase) &&
+                    (rule.FileSystemRights & FileSystemRights.Write) != 0)
+                    return false;
+                if (string.Equals(rule.IdentityReference.Value, owner.Value, StringComparison.OrdinalIgnoreCase) &&
+                    (rule.FileSystemRights & FileSystemRights.FullControl) == FileSystemRights.FullControl)
+                    ownerHasFullControl = true;
+            }
+            return ownerHasFullControl;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static DirectorySecurity NewDirectorySecurity(SecurityIdentifier owner)
+    {
+        var security = new DirectorySecurity();
+        AddFullControl(security, true, owner);
+        return security;
+    }
+
+    private static FileSecurity NewFileSecurity(SecurityIdentifier owner)
+    {
+        var security = new FileSecurity();
+        AddFullControl(security, false, owner);
+        return security;
+    }
+
+    private static void AddFullControl(FileSystemSecurity security, bool inherit, SecurityIdentifier owner)
+    {
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        var flags = inherit
+            ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
+            : InheritanceFlags.None;
+        security.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
+            flags, PropagationFlags.None, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl,
+            flags, PropagationFlags.None, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl,
+            flags, PropagationFlags.None, AccessControlType.Allow));
     }
 }

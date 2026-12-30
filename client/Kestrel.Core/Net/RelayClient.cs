@@ -23,12 +23,79 @@ public sealed class RelayClient : IDisposable
     private readonly HttpClient _http;
     private readonly string _baseUrl;
 
+    /// <summary>
+    /// Check and clean a server address. Only https:// and .onion addresses
+    /// are safe for the mailbox read key. Plain http:// is allowed only for
+    /// a .onion address (or this computer), because Tor encrypts it.
+    /// </summary>
+    public static string NormalizeBaseUrl(string? baseUrl)
+    {
+        var text = (baseUrl ?? "").Trim();
+        if (text.Length == 0) throw new ArgumentException("Relay address is empty.");
+        if (!text.Contains("://", StringComparison.Ordinal))
+        {
+            if (!Uri.TryCreate("http://" + text, UriKind.Absolute, out var bare) ||
+                string.IsNullOrEmpty(bare.Host))
+                throw new ArgumentException("Write a valid server address.");
+            var useHttp = IsOnionHost(bare.Host) || IsLoopbackHost(bare.Host);
+            text = (useHttp ? "http://" : "https://") + text;
+        }
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
+            throw new ArgumentException("Write a valid server address.");
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+            throw new ArgumentException("The server address must start with http:// or https://.");
+        if (string.IsNullOrEmpty(uri.Host))
+            throw new ArgumentException("Write a valid server address.");
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new ArgumentException("The server address must not have a user name or password.");
+        if (uri.Query.Length > 0 || uri.Fragment.Length > 0)
+            throw new ArgumentException("The server address must not have a query or fragment.");
+
+        if (uri.Scheme == Uri.UriSchemeHttp)
+        {
+            if (IsOnionHost(uri.Host))
+            {
+                if (!IsValidOnionHost(uri.Host))
+                    throw new ArgumentException("Write a valid .onion server address.");
+            }
+            else if (!IsLoopbackHost(uri.Host))
+            {
+                throw new ArgumentException("Use https:// for a server address that is not .onion.");
+            }
+        }
+        else if (IsOnionHost(uri.Host) && !IsValidOnionHost(uri.Host))
+        {
+            throw new ArgumentException("Write a valid .onion server address.");
+        }
+        return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+    }
+
+    private static bool IsOnionHost(string host) =>
+        host.TrimEnd('.').EndsWith(".onion", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsValidOnionHost(string host)
+    {
+        var name = host.TrimEnd('.').ToLowerInvariant();
+        if (!name.EndsWith(".onion", StringComparison.Ordinal)) return false;
+        name = name[..^6];
+        if (name.Length != 56) return false;
+        foreach (var c in name)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) return false;
+        }
+        return true;
+    }
+
+    private static bool IsLoopbackHost(string host)
+    {
+        host = host.Trim('[', ']');
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        return IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
+    }
+
     public RelayClient(string baseUrl, string? socksProxyUrl = null, HttpMessageHandler? handler = null)
     {
-        _baseUrl = (baseUrl ?? "").Trim().TrimEnd('/');
-        if (_baseUrl.Length == 0) throw new ArgumentException("Relay address is empty.");
-        if (!_baseUrl.StartsWith("http://") && !_baseUrl.StartsWith("https://"))
-            _baseUrl = "http://" + _baseUrl;
+        _baseUrl = NormalizeBaseUrl(baseUrl);
 
         if (handler is null)
         {

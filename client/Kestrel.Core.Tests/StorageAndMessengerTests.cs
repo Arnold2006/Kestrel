@@ -504,6 +504,140 @@ public class MessengerTests
         Assert.Equal("Hello Bob", Assert.Single(reply.Messages).Message.Text);
     }
 
+    [Fact]
+    public async Task BadPacketsDoNotDropOtherMessages()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        // A PreKey packet with an invalid identity key (all zeros).
+        var forged = new byte[4 + 32 + 32 + 4 + 4 + 80];
+        forged[0] = (byte)'K';
+        forged[1] = (byte)'S';
+        forged[2] = Protocol.Version;
+        forged[3] = Protocol.TypePreKey;
+        Bytes.WriteUInt32BE(forged, 68, bobAcc.PreKeyId);
+        Bytes.WriteUInt32BE(forged, 72, bobAcc.OneTimePreKeyId);
+        await bobRelay.DepositAsync(bobAcc.MailboxId, forged);
+
+        // A contact request whose invite has a null signature.
+        var bobInvite = Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode());
+        var mallory = AccountFactory.NewAccount("Mallory");
+        var badInvite = Invite.Parse(AccountFactory.MakeInvite(mallory).ToCode());
+        badInvite.SignedPreKeySig = null!;
+        await DepositFakeContactRequest(bobRelay, bobAcc, mallory, bobInvite, badInvite);
+
+        // A normal message in the same batch must still arrive.
+        var bobInAlice = AddContact(aliceStore, bobInvite, "Bob");
+        AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        await alice.SendTextAsync(bobInAlice, "Still here");
+        var got = await bob.ReceiveAsync();
+        Assert.Equal("Still here", Assert.Single(got.Messages).Message.Text);
+        Assert.Empty(got.AddedContacts);
+    }
+
+    [Fact]
+    public async Task ReplayedPreKeyPacketIsIgnored()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+        var bobInAlice = AddContact(aliceStore, Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode()), "Bob");
+        AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+
+        await alice.SendTextAsync(bobInAlice, "One time");
+        var packet = relay.Deposited.Single();
+        var first = await bob.ReceiveAsync();
+        Assert.Equal("One time", Assert.Single(first.Messages).Message.Text);
+        Assert.NotEqual(1u, bobAcc.OneTimePreKeyId);
+
+        await bobRelay.DepositAsync(bobAcc.MailboxId, packet);
+        var second = await bob.ReceiveAsync();
+        Assert.Empty(second.Messages);
+        Assert.Single(bobStore.Contacts[0].Messages);
+    }
+
+    [Fact]
+    public void Replay_hashes_drop_together_with_their_one_time_prekey()
+    {
+        var account = AccountFactory.NewAccount("Bob");
+        AccountFactory.ConsumeOneTimePreKey(account, account.OneTimePreKeyId);
+        var oldId = account.OldOneTimePreKeys.Last().Id;
+        AccountFactory.RecordSeenPreKey(account, oldId, "first");
+        for (int i = 0; i < AccountFactory.MaxSeenPerOneTimePreKey; i++)
+            AccountFactory.RecordSeenPreKey(account, oldId, "h" + i);
+
+        // The old key and all its hashes are gone together. No replay can pass.
+        Assert.Null(AccountFactory.FindOneTimePreKey(account, oldId));
+        Assert.DoesNotContain(account.OldOneTimePreKeys, k => k.Id == oldId);
+        Assert.False(AccountFactory.HasSeenPreKey(account, oldId, "first"));
+        Assert.DoesNotContain(account.SeenPreKeys, s => s.OneTimePreKeyId == oldId);
+
+        // Rotation also trims the oldest old key and its hashes together.
+        var keep = account.OneTimePreKeyId;
+        AccountFactory.RecordSeenPreKey(account, keep, "keep");
+        for (int i = 0; i <= AccountFactory.MaxOldOneTimePreKeys; i++)
+        {
+            AccountFactory.RecordSeenPreKey(account, account.OneTimePreKeyId, "r" + i);
+            AccountFactory.ConsumeOneTimePreKey(account, account.OneTimePreKeyId);
+        }
+        Assert.Null(AccountFactory.FindOneTimePreKey(account, keep));
+        Assert.False(AccountFactory.HasSeenPreKey(account, keep, "keep"));
+        var lastOld = account.OldOneTimePreKeys.Last();
+        Assert.True(AccountFactory.HasSeenPreKey(account, lastOld.Id, "r" + AccountFactory.MaxOldOneTimePreKeys));
+    }
+
+    [Fact]
+    public async Task OldInviteStillWorksAfterOneTimePreKeyRotation()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        var (carolAcc, carolStore, carolVault, carolRelay) = NewUser("Carol", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        using var _3 = carolRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        var carol = NewMessenger(carolStore, carolVault, carolRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+        await carol.EnsureMailboxAsync();
+
+        // Bob gives the same old invite to Alice and Carol.
+        var oldBobInvite = Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode());
+        var bobInAlice = AddContact(aliceStore, oldBobInvite, "Bob");
+        var bobInCarol = AddContact(carolStore, oldBobInvite, "Bob");
+        AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(carolAcc).ToCode()), "Carol");
+
+        await alice.SendTextAsync(bobInAlice, "From Alice");
+        var gotAlice = await bob.ReceiveAsync();
+        Assert.Equal("From Alice", Assert.Single(gotAlice.Messages).Message.Text);
+        Assert.NotEqual(oldBobInvite.OneTimePreKeyId, bobAcc.OneTimePreKeyId);
+        var newInvite = AccountFactory.MakeInvite(bobAcc);
+        Assert.NotEqual(oldBobInvite.OneTimePreKey, newInvite.OneTimePreKey);
+        Assert.NotEqual(oldBobInvite.OneTimePreKeyId, newInvite.OneTimePreKeyId);
+
+        // Carol still uses the old invite code and can start a chat.
+        await carol.SendTextAsync(bobInCarol, "From Carol");
+        var gotCarol = await bob.ReceiveAsync();
+        Assert.Equal("From Carol", Assert.Single(gotCarol.Messages).Message.Text);
+    }
+
     private static async Task DepositFakeContactRequest(RelayClient aliceRelay, AccountData aliceAcc,
         AccountData sender, Invite aliceInvite, Invite? carriedInvite)
     {

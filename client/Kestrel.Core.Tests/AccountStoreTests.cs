@@ -1,4 +1,7 @@
+using System.Diagnostics;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Konscious.Security.Cryptography;
@@ -34,6 +37,183 @@ public class AccountStoreTests
             Assert.Empty(Directory.GetFiles(baseDir));
         }
         finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void New_user_folder_is_private_to_the_windows_user_who_made_it()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var baseDir = TempDir();
+        try
+        {
+            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var security = new DirectoryInfo(created.Account.FolderPath).GetAccessControl();
+            Assert.True(security.AreAccessRulesProtected);
+            var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().ToList();
+            var authUsers = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+            Assert.DoesNotContain(rules, r => r.IdentityReference.Value == authUsers.Value);
+            var me = WindowsIdentity.GetCurrent().User!;
+            Assert.Contains(rules, r => r.IdentityReference.Value == me.Value &&
+                r.AccessControlType == AccessControlType.Allow &&
+                (r.FileSystemRights & FileSystemRights.FullControl) == FileSystemRights.FullControl);
+            Assert.Contains(rules, r => r.IdentityReference.Value ==
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null).Value);
+
+            // Files written later inherit only the private rules.
+            var probe = Path.Combine(created.Account.FolderPath, "probe.txt");
+            File.WriteAllText(probe, "x");
+            var fileRules = new FileInfo(probe).GetAccessControl()
+                .GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().ToList();
+            Assert.DoesNotContain(fileRules, r => r.IdentityReference.Value == authUsers.Value);
+        }
+        finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void Startup_repair_removes_old_wide_acl_from_user_folders()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var baseDir = TempDir();
+        try
+        {
+            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var dir = created.Account.FolderPath;
+            var info = new DirectoryInfo(dir);
+            var wide = new DirectorySecurity();
+            wide.SetAccessRuleProtection(false, false);
+            wide.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                FileSystemRights.Modify,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            info.SetAccessControl(wide);
+            var authUsers = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+            var before = info.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>();
+            Assert.Contains(before, r => r.IdentityReference.Value == authUsers.Value);
+
+            // The app runs this at startup, before any login.
+            AccountStore.ProtectUserFolders(baseDir);
+
+            var security = info.GetAccessControl();
+            Assert.True(security.AreAccessRulesProtected);
+            var after = security.GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>();
+            Assert.DoesNotContain(after, r => r.IdentityReference.Value == authUsers.Value);
+            var vaultAcl = new FileInfo(Path.Combine(dir, "kestrel.vault")).GetAccessControl()
+                .GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>();
+            Assert.DoesNotContain(vaultAcl, r => r.IdentityReference.Value == authUsers.Value);
+        }
+        finally { Directory.Delete(baseDir, true); }
+    }
+
+    private static SecurityIdentifier AuthUsersSid() =>
+        new(WellKnownSidType.AuthenticatedUserSid, null);
+
+    private static void SetWideDirectoryAcl(string dir)
+    {
+        var wide = new DirectorySecurity();
+        wide.SetAccessRuleProtection(true, false);
+        wide.AddAccessRule(new FileSystemAccessRule(
+            AuthUsersSid(), FileSystemRights.Modify,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(dir).SetAccessControl(wide);
+    }
+
+    private static bool HasAuthUsersRule(string path)
+    {
+        var info = new DirectoryInfo(path);
+        return info.GetAccessControl()
+            .GetAccessRules(true, true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>()
+            .Any(r => r.IdentityReference.Value == AuthUsersSid().Value);
+    }
+
+    [Fact]
+    public void Wrong_passphrase_does_not_change_the_folder_acl()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var baseDir = TempDir();
+        try
+        {
+            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            SetWideDirectoryAcl(created.Account.FolderPath);
+            Assert.True(HasAuthUsersRule(created.Account.FolderPath));
+
+            Assert.Throws<VaultException>(() => AccountStore.Login(baseDir, "Alice", "wrong passphrase"));
+            Assert.True(HasAuthUsersRule(created.Account.FolderPath));
+
+            AccountStore.Login(baseDir, "Alice", "alice passphrase");
+            Assert.False(HasAuthUsersRule(created.Account.FolderPath));
+        }
+        finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void Startup_repair_leaves_other_folders_alone()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var baseDir = TempDir();
+        try
+        {
+            AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var unrelated = Path.Combine(baseDir, "Not A Kestrel User");
+            Directory.CreateDirectory(unrelated);
+            SetWideDirectoryAcl(unrelated);
+            Assert.True(HasAuthUsersRule(unrelated));
+
+            AccountStore.ProtectUserFolders(baseDir);
+
+            Assert.True(HasAuthUsersRule(unrelated));
+        }
+        finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void Startup_repair_does_not_follow_junctions()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var baseDir = TempDir();
+        var outside = TempDir();
+        try
+        {
+            var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            SetWideDirectoryAcl(created.Account.FolderPath);
+            SetWideDirectoryAcl(outside);
+            var link = Path.Combine(created.Account.FolderPath, "media-link");
+            var psi = new ProcessStartInfo("cmd.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add("mklink");
+            psi.ArgumentList.Add("/J");
+            psi.ArgumentList.Add(link);
+            psi.ArgumentList.Add(outside);
+            using (var process = Process.Start(psi))
+            {
+                Assert.NotNull(process);
+                Assert.True(process!.WaitForExit(10000));
+                Assert.Equal(0, process.ExitCode);
+            }
+            Assert.True(HasAuthUsersRule(outside));
+
+            AccountStore.ProtectUserFolders(baseDir);
+
+            Assert.False(HasAuthUsersRule(created.Account.FolderPath));
+            Assert.True(HasAuthUsersRule(outside));
+            Directory.Delete(link);
+        }
+        finally
+        {
+            try { Directory.Delete(baseDir, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
     }
 
     [Fact]

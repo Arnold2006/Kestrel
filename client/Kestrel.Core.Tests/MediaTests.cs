@@ -71,8 +71,18 @@ public class MediaStoreTests
         Assert.Equal("image/jpeg", image.Mime);
         Assert.True(MediaTypes.TryGet("clip.mp4", out var video));
         Assert.Equal("video", video.Kind);
+        Assert.True(MediaTypes.TryGet("Backup.ZIP", out var zip));
+        Assert.Equal("file", zip.Kind);
+        Assert.Equal("application/zip", zip.Mime);
+        Assert.True(MediaTypes.TryGet("photos.rar", out var rar));
+        Assert.Equal("file", rar.Kind);
+        Assert.Equal("application/vnd.rar", rar.Mime);
+        Assert.True(MediaTypes.IsAllowed("file", "application/zip"));
+        Assert.True(MediaTypes.IsAllowed("file", "application/vnd.rar"));
+        Assert.False(MediaTypes.TryGet("archive.7z", out _));
         Assert.False(MediaTypes.TryGet("program.exe", out _));
         Assert.False(MediaTypes.IsAllowed("image", "video/mp4"));
+        Assert.False(MediaTypes.IsAllowed("file", "image/jpeg"));
         Assert.Equal("photo.jpg", MediaTypes.CleanFileName(@"C:\Users\Ole\Pictures\photo.jpg"));
         Assert.Equal("clip.mp4", MediaTypes.CleanFileName("../../clip.mp4"));
         Assert.Equal("media", MediaTypes.CleanFileName("   "));
@@ -230,6 +240,43 @@ public class MediaMessengerTests
     }
 
     [Fact]
+    public async Task ZipAndRarFilesAreSentAndReceived()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var zip = MakeFile(1300 * 1024 + 3, "SECRET_ZIP_DATA_MARKER");
+        await alice.Messenger.SendMediaAsync(bobInAlice, zip, "file", "archive.zip", "application/zip");
+        var rar = MakeFile(1200 * 1024 + 9, "SECRET_RAR_DATA_MARKER");
+        await alice.Messenger.SendMediaAsync(bobInAlice, rar, "file", "photos.rar", "application/vnd.rar");
+
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Equal(2, got.Messages.Count);
+        var gotZip = got.Messages[0].Message;
+        Assert.Equal("file", gotZip.Kind);
+        Assert.Equal("archive.zip", gotZip.FileName);
+        Assert.Equal("application/zip", gotZip.Mime);
+        Assert.Equal(zip.Length, gotZip.Size);
+        Assert.Equal(zip, bob.Media.Read(gotZip.MediaId));
+        var gotRar = got.Messages[1].Message;
+        Assert.Equal("file", gotRar.Kind);
+        Assert.Equal("photos.rar", gotRar.FileName);
+        Assert.Equal("application/vnd.rar", gotRar.Mime);
+        Assert.Equal(rar.Length, gotRar.Size);
+        Assert.Equal(rar, bob.Media.Read(gotRar.MediaId));
+
+        // The sender keeps the archive messages in the history.
+        Assert.Equal(2, alice.Store.Contacts[0].Messages.Count);
+        Assert.All(alice.Store.Contacts[0].Messages, m => Assert.True(m.IsMedia));
+    }
+
+    [Fact]
     public async Task BadMediaInputIsRejected()
     {
         using var relay = new FakeRelay();
@@ -242,6 +289,10 @@ public class MediaMessengerTests
             alice.Messenger.SendMediaAsync(bobInAlice, new byte[10], "image", "photo.exe", "application/octet-stream"));
         await Assert.ThrowsAsync<ArgumentException>(() =>
             alice.Messenger.SendMediaAsync(bobInAlice, new byte[10], "text", "photo.jpg", "image/jpeg"));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            alice.Messenger.SendMediaAsync(bobInAlice, new byte[10], "file", "archive.7z", "application/x-7z-compressed"));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            alice.Messenger.SendMediaAsync(bobInAlice, new byte[10], "file", "archive.zip", "image/jpeg"));
         Assert.Empty(relay.Deposited);
         Assert.Empty(alice.Store.Contacts[0].Messages);
     }

@@ -144,6 +144,7 @@ public sealed class MessageItem
     public ImageSource? Preview { get; init; }
     public string MediaTitle { get; init; } = "";
     public string OpenLabel { get; init; } = "Open";
+    public Visibility OpenVisibility { get; init; } = Visibility.Visible;
     public string MediaId { get; init; } = "";
 }
 
@@ -201,6 +202,7 @@ public partial class MainWindow : Window
     {
         _rootDataDir = AppSettings.BaseDataDir(AppSettings.ReadInstallerDataDir());
         try { Directory.CreateDirectory(_rootDataDir); } catch { /* shown when the user logs in or creates a user */ }
+        try { AccountStore.ProtectUserFolders(_rootDataDir); } catch { /* login tries again */ }
         ShowPanel(LoginPanel);
         LoginNameBox.Focus();
     }
@@ -994,10 +996,10 @@ public partial class MainWindow : Window
                 var senderVisibility = showSender ? Visibility.Visible : Visibility.Collapsed;
                 if (m.IsMedia)
                 {
-                    var kindText = m.Kind == "video" ? "Video" : "Image";
+                    var kindText = MediaTypes.DisplayName(m.Kind);
                     ImageSource? preview = null;
                     var imageVisibility = Visibility.Collapsed;
-                    if (m.Kind == "image")
+                    if (m.Kind == MediaTypes.ImageKind)
                     {
                         preview = LoadPreview(m.MediaId);
                         if (preview is not null) imageVisibility = Visibility.Visible;
@@ -1016,7 +1018,8 @@ public partial class MainWindow : Window
                         ImageVisibility = imageVisibility,
                         Preview = preview,
                         MediaTitle = $"{kindText}: {m.FileName} ({FormatSize(m.Size)})",
-                        OpenLabel = m.Kind == "video" ? "Open video" : "Open image",
+                        OpenLabel = m.Kind == MediaTypes.VideoKind ? "Open video" : "Open image",
+                        OpenVisibility = m.Kind == MediaTypes.FileKind ? Visibility.Collapsed : Visibility.Visible,
                         MediaId = m.MediaId,
                     });
                 }
@@ -1069,6 +1072,8 @@ public partial class MainWindow : Window
         return (bytes / (1024.0 * 1024.0)).ToString("0.0") + " MB";
     }
 
+    private static string KindLower(string? kind) => MediaTypes.DisplayName(kind).ToLowerInvariant();
+
     private void MediaOpen_Click(object sender, RoutedEventArgs e)
     {
         var messages = CurrentMessages;
@@ -1087,7 +1092,14 @@ public partial class MainWindow : Window
         if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
         var msg = messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
         if (msg is null) return;
-        var kindText = msg.Kind == "video" ? "video" : "image";
+        await SaveMediaAsync(msg);
+    }
+
+    private async Task SaveMediaAsync(ChatMessage msg)
+    {
+        var media = _mediaStore;
+        if (media is null) return;
+        var kindText = KindLower(msg.Kind);
         var fileName = MediaTypes.CleanFileName(msg.FileName);
         var ext = Path.GetExtension(fileName);
         var filter = ext.Length > 1
@@ -1105,7 +1117,7 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog(this) != true) return;
         try
         {
-            var media = _mediaStore;
+            var mediaId = msg.MediaId;
             var bytes = await Task.Run(() => media.Read(mediaId));
             await File.WriteAllBytesAsync(dlg.FileName, bytes);
             StatusText.Text = $"{char.ToUpperInvariant(kindText[0])}{kindText[1..]} saved: {Path.GetFileName(dlg.FileName)}";
@@ -1123,7 +1135,7 @@ public partial class MainWindow : Window
         if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
         var msg = messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
         if (msg is null) return;
-        var kindText = msg.Kind == "video" ? "video" : "image";
+        var kindText = KindLower(msg.Kind);
         var answer = MessageBox.Show(
             $"Delete this {kindText} from Kestrel?\nThe message and the sealed file are removed from your user folder.",
             "Kestrel", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
@@ -1209,10 +1221,11 @@ public partial class MainWindow : Window
         if ((_selected is null && _selectedGroup is null) || _messenger is null || _mediaStore is null) return;
         var dlg = new OpenFileDialog
         {
-            Title = "Send image or video",
-            Filter = "Images and videos|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi|" +
+            Title = "Send image, video, ZIP or RAR file",
+            Filter = "Images, videos and files|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi;*.zip;*.rar|" +
                      "Images|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff|" +
-                     "Videos|*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi",
+                     "Videos|*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi|" +
+                     "ZIP and RAR files|*.zip;*.rar",
             CheckFileExists = true,
             Multiselect = false,
         };
@@ -1220,7 +1233,7 @@ public partial class MainWindow : Window
         var path = dlg.FileName;
         if (!MediaTypes.TryGet(Path.GetFileName(path), out var info))
         {
-            StatusText.Text = "This file type is not supported. Use common image or video files.";
+            StatusText.Text = "This file type is not supported. Use a common image, video, ZIP or RAR file.";
             return;
         }
         FileInfo fileInfo;
@@ -1250,7 +1263,7 @@ public partial class MainWindow : Window
         var group = _selectedGroup;
         var messenger = _messenger;
         var kind = info.Kind;
-        var kindText = kind == "video" ? "Video" : "Image";
+        var kindText = MediaTypes.DisplayName(kind);
         var fileName = fileInfo.Name;
         var mime = info.Mime;
         OutgoingMedia? transfer = null;

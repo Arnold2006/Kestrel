@@ -57,12 +57,14 @@ public sealed class Invite
 
     public void Validate()
     {
+        Name ??= "";
         if (Version != 1) throw new FormatException("This invite code is from a newer version.");
         if (!Bytes.IsHex32(UserId)) throw new FormatException("Invite code has a bad user ID.");
         if (!Bytes.IsHex32(MailboxId)) throw new FormatException("Invite code has a bad mailbox ID.");
         if (!Bytes.IsHex32(SignedPreKey)) throw new FormatException("Invite code has a bad prekey.");
         if (!Bytes.IsHex32(OneTimePreKey)) throw new FormatException("Invite code has a bad prekey.");
-        if (SignedPreKeySig.Length != 128) throw new FormatException("Invite code has a bad signature.");
+        if (string.IsNullOrEmpty(SignedPreKeySig) || SignedPreKeySig.Length != 128)
+            throw new FormatException("Invite code has a bad signature.");
         try { _ = Bytes.HexToBytes(SignedPreKeySig); }
         catch { throw new FormatException("Invite code has a bad signature."); }
 

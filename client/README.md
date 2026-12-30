@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.7-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.8-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.7-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.8-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -46,7 +46,7 @@ internet.
    all user data. The default is `C:\KestrelData`. Click **Change** to
    pick another folder. The installer writes this path to
    `HKLM\Software\Kestrel` (`DataDir`), creates the folder and lets
-   signed-in Windows users write in it.
+   each signed-in Windows user make their own user folder in it.
 4. The installer adds a Start menu shortcut and a desktop shortcut for
    all users.
 5. Uninstall from Windows Settings > Apps. If you install a newer
@@ -73,9 +73,11 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
 - Each Kestrel user has its own vault, settings, contacts, messages and
   Tor data folder (`<base>\<username>\tor`). Two Kestrel users can run
   in two app windows at the same time.
-- New vaults use only the passphrase (Argon2id) and are not tied to a
-  Windows user. You can log in with the same username and passphrase
-  from any Windows user that can write in the base folder.
+- Each user folder is private to the Windows user who made it, plus
+  Windows administrators. Other Windows users on the same computer cannot
+  read or change it. New vaults use only the passphrase (Argon2id) and are
+  not tied to a Windows user. When you upgrade from an older version,
+  Kestrel tightens the folder when the app starts.
 - A single old vault at the root of the base folder (version 0.5.0 and
   older) still opens. Log in with its username and passphrase; the app
   then moves it into `<base>\<username>` and upgrades it to the new
@@ -131,6 +133,10 @@ The app needs an internet connection.
   once and upgrades them to version 2.
 - Contacts: an invite code holds the user ID, mailbox ID and the public
   prekeys, signed by the identity key. It never holds the read key.
+- Server address: Kestrel accepts `https://` addresses and `.onion`
+  addresses. It refuses a plain `http://` address that is not `.onion`,
+  because the address and the mailbox read key would then be visible to
+  a Tor exit node.
 - Profile picture (avatar): click your avatar and name at the top left to
   open **Profile**. Pick an image up to 10 MB. Kestrel crops it to a square,
   makes a 256 x 256 JPEG up to 128 KB and seals it in your media folder.
@@ -161,7 +167,7 @@ The app needs an internet connection.
   member count. Click a group to open it. The group view shows the group
   name, the member list (`Members (N): ...`, with `(you)` for you) and a
   **Leave group** button. The member list is the group roster: it also
-  includes people who were invited and have not accepted yet. Each group message (text, image or video) is
+  includes people who were invited and have not accepted yet. Each group message (text, image, video, ZIP or RAR file) is
   sealed separately for every other member through the normal one-to-one
   chat session, so the server sees only the same kind of sealed packets as
   for direct messages. Incoming group messages show the sender's name above
@@ -190,7 +196,10 @@ The app needs an internet connection.
   The request does not add a chat message.
 - Encryption: X3DH (X25519, signed prekey, one-time prekey) to start a
   session, then Double Ratchet. Each packet is XChaCha20-Poly1305 and
-  the header is bound to it.
+  the header is bound to it. Kestrel uses a one-time prekey once, then
+  replaces it, and ignores a replayed start packet. It keeps a limited
+  number of old prekeys so old invite codes still work for a while. If an
+  old invite code stops working, share a new one.
 - Tor: the app runs the bundled `tor.exe` as a hidden child process
   with a local SOCKS port, waits for "Bootstrapped 100%", then sends all
   server traffic through it. `tor.exe` is stopped when the app closes
@@ -204,8 +213,8 @@ The app needs an internet connection.
   and click Copy. Right-click a message and click Copy message to copy all
   of it, or Select all to select it. Paste into the message box with Ctrl+V,
   or right-click and click Paste.
-- Images and videos: click the round **+** button, pick a file (up to 500 MB),
-  and Kestrel sends it as ordered encrypted chunks. The receiver joins
+- Images, videos, ZIP and RAR files: click the round **+** button, pick a file
+  (up to 500 MB), and Kestrel sends it as ordered encrypted chunks. The receiver joins
   the chunks and saves one sealed file `<base>\<username>\media\<id>.kmedia`.
   The file key comes from the account read key and the media ID through
   HKDF-SHA256; the file is sealed with XChaCha20-Poly1305. The relay
@@ -220,9 +229,11 @@ The app needs an internet connection.
     such as MP4 (H.264/H.265/AAC), WebM (VP8/VP9/Opus), MKV, MOV, AVI and
     WMV play without extra Windows codec packs.
   - Nothing is written to the Windows temp folder.
-- Save and delete media: each image or video message has a **Save** button
+- Save and delete media: each image, video or file message has a **Save** button
   and a **Delete** button. Save asks where to put a copy. Kestrel decrypts
   the sealed file and writes the original bytes to the place you pick.
+  ZIP and RAR files are not opened inside Kestrel. Use **Save** (or **Save file**)
+  to write the archive to disk, then open it with your own archive tool.
   Delete asks first, then removes the message from the chat and deletes the
   sealed `.kmedia` file from your user folder. The other person keeps
   their own copy.
@@ -279,7 +290,7 @@ The app needs an internet connection.
   mailbox.
 - Tor log: reads the bootstrap percent from Tor log lines.
 - Media: the encrypted media file is sealed in the user media folder;
-  images and videos are sent in chunks below the relay packet limit,
+  images, videos, ZIP and RAR files are sent in chunks below the relay packet limit,
   the receiver gets the same bytes, the vault keeps only message
   details, and bad media input is rejected.
 - Media delete: deleting a sealed media file removes it from the user
