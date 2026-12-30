@@ -2,10 +2,12 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <?define DataFolderSddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;CO)(A;;0x85;;;AU)" ?>
-  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.9.8"
+  <Package Name="Kestrel" Manufacturer="Kestrel" Version="0.9.9"
            UpgradeCode="7E0C2F5A-6B1D-4C8E-9F3A-2D5B8C1E4A70"
            Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
     <SummaryInformation Description="Kestrel private messenger" />
+    <Icon Id="KestrelIcon" SourceFile="installer\payload\Kestrel.exe" />
+    <Property Id="ARPPRODUCTICON" Value="KestrelIcon" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of Kestrel is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <ui:WixUI Id="KestrelUI" InstallDirectory="INSTALLFOLDER" />
@@ -14,7 +16,6 @@
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DesktopShortcut" />
       <ComponentRef Id="DataFolder" />
-      <ComponentRef Id="DataFolderAcl" />
     </Feature>
   </Package>
 
@@ -157,15 +158,6 @@
         </CreateFolder>
         <RegistryValue Root="HKLM" Key="Software\Kestrel" Name="DataDir" Type="string"
                        Value="[DATADIR]" KeyPath="yes" />
-      </Component>
-      <!-- A new component applies the folder ACL again on an upgrade from a
-           version that gave Authenticated Users Modify on the base folder. -->
-      <Component Id="DataFolderAcl" Guid="D4E5F607-4444-4555-8666-C77788889999">
-        <CreateFolder>
-          <PermissionEx Id="DataFolderAclPerm" Sddl="$(var.DataFolderSddl)" />
-        </CreateFolder>
-        <RegistryValue Root="HKLM" Key="Software\Kestrel" Name="DataFolderAcl" Type="integer"
-                       Value="1" KeyPath="yes" />
       </Component>
     </DirectoryRef>
   </Fragment>

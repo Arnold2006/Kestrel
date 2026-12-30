@@ -1,6 +1,7 @@
 <Window x:Class="Kestrel.App.ServerReminderWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Icon="Assets/Kestrel.ico"
         Title="Add the server address" Width="480" MinHeight="260" MinWidth="400" SizeToContent="Height"
         Background="{StaticResource WindowBackground}"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize">

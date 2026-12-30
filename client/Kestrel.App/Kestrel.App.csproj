@@ -8,10 +8,11 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>Kestrel</AssemblyName>
     <RootNamespace>Kestrel.App</RootNamespace>
-    <Version>0.9.8</Version>
-    <FileVersion>0.9.8.0</FileVersion>
-    <InformationalVersion>0.9.8</InformationalVersion>
-    <AssemblyVersion>0.9.8.0</AssemblyVersion>
+    <ApplicationIcon>Assets\Kestrel.ico</ApplicationIcon>
+    <Version>0.9.9</Version>
+    <FileVersion>0.9.9.0</FileVersion>
+    <InformationalVersion>0.9.9</InformationalVersion>
+    <AssemblyVersion>0.9.9.0</AssemblyVersion>
     <Platforms>x64</Platforms>
     <!-- Only bundle the x64 LibVLC codecs in this x64 installer. -->
     <VlcWindowsX64Enabled>true</VlcWindowsX64Enabled>
@@ -32,6 +33,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Kestrel.Core\Kestrel.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\Kestrel.ico" />
   </ItemGroup>
 
   <ItemGroup>
