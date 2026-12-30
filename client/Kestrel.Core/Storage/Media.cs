@@ -5,12 +5,20 @@ namespace Kestrel.Core.Storage;
 
 public sealed record MediaTypeInfo(string Kind, string Mime);
 
-/// <summary>File types for image, video and archive messages, and limits for one media file.</summary>
+/// <summary>File types for image, video and archive messages, and limits for one media file.
+/// Archive messages are ZIP or RAR files. Split parts with numbers 001 to 999
+/// (name.zip.001, name.rar.001, name.7z.001, name.mp4.001, name.001) are files too.</summary>
 public static class MediaTypes
 {
     public const string ImageKind = "image";
     public const string VideoKind = "video";
     public const string FileKind = "file";
+
+    /// <summary>MIME type for a plain split part such as name.001 or name.7z.001.</summary>
+    public const string SplitPartMime = "application/octet-stream";
+
+    /// <summary>File picker patterns for split parts 001 to 999. Windows * also matches dots.</summary>
+    public const string SplitPartPickerPatterns = "*.0??;*.1??;*.2??;*.3??;*.4??;*.5??;*.6??;*.7??;*.8??;*.9??";
 
     /// <summary>Title word for a message kind.</summary>
     public static string DisplayName(string? kind) => kind switch
@@ -41,23 +49,81 @@ public static class MediaTypes
         [".rar"] = new(FileKind, "application/vnd.rar"),
     };
 
-    /// <summary>Read the media kind and MIME type from the file extension.</summary>
+    /// <summary>Read the media kind and MIME type from the file extension.
+    /// Split archive parts such as name.zip.001, name.rar.001 or name.001 are files.</summary>
     public static bool TryGet(string? fileName, out MediaTypeInfo info)
     {
         info = new MediaTypeInfo("", "");
         if (string.IsNullOrWhiteSpace(fileName)) return false;
+        string name;
         string ext;
-        try { ext = Path.GetExtension(fileName); }
+        try
+        {
+            name = Path.GetFileName(fileName);
+            ext = Path.GetExtension(name);
+        }
         catch { return false; }
         if (string.IsNullOrEmpty(ext)) return false;
-        if (!ByExtension.TryGetValue(ext, out var found)) return false;
-        info = found;
+        if (ByExtension.TryGetValue(ext, out var found))
+        {
+            info = found;
+            return true;
+        }
+        if (!TryGetSplitPart(name, out _, out var part)) return false;
+        info = part;
         return true;
+    }
+
+    /// <summary>
+    /// Read a split part name: name.zip.001 is a ZIP part, name.rar.001 is a RAR part,
+    /// and any other name.001 to name.999 is a plain split file part.
+    /// </summary>
+    private static bool TryGetSplitPart(string name, out string baseExt, out MediaTypeInfo info)
+    {
+        baseExt = "";
+        info = new MediaTypeInfo(FileKind, SplitPartMime);
+        string ext;
+        try { ext = Path.GetExtension(name); } catch { return false; }
+        if (!IsVolumeExtension(ext) || name.Length <= ext.Length) return false;
+        try { baseExt = Path.GetExtension(name[..^ext.Length]); } catch { /* keep empty */ }
+        if (string.Equals(baseExt, ".rar", StringComparison.OrdinalIgnoreCase))
+            info = ByExtension[".rar"];
+        else if (string.Equals(baseExt, ".zip", StringComparison.OrdinalIgnoreCase))
+            info = ByExtension[".zip"];
+        return true;
+    }
+
+    /// <summary>True for a split part number from .001 to .999.</summary>
+    private static bool IsVolumeExtension(string ext)
+    {
+        if (ext.Length != 4 || ext[0] != '.') return false;
+        var number = 0;
+        for (var i = 1; i < 4; i++)
+        {
+            var c = ext[i];
+            if (c < '0' || c > '9') return false;
+            number = number * 10 + (c - '0');
+        }
+        return number >= 1;
+    }
+
+    /// <summary>Keep the whole split part suffix (.zip.001 or .rar.001) when a long name is cut.</summary>
+    private static string ExtensionToKeep(string name)
+    {
+        var ext = Path.GetExtension(name);
+        if (ext.Length > 12) return "";
+        if (TryGetSplitPart(name, out var baseExt, out _) &&
+            (string.Equals(baseExt, ".zip", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(baseExt, ".rar", StringComparison.OrdinalIgnoreCase)) &&
+            baseExt.Length + ext.Length <= 12)
+            return baseExt + ext;
+        return ext;
     }
 
     public static bool IsAllowed(string? kind, string? mime)
     {
         if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(mime)) return false;
+        if (kind == FileKind && mime == SplitPartMime) return true;
         foreach (var t in ByExtension.Values)
         {
             if (t.Kind == kind && t.Mime == mime) return true;
@@ -82,8 +148,7 @@ public static class MediaTypes
         if (s.Length == 0) return "media";
         if (s.Length > 120)
         {
-            var ext = Path.GetExtension(s);
-            if (ext.Length > 12) ext = "";
+            var ext = ExtensionToKeep(s);
             var stemLen = Math.Max(1, 120 - ext.Length);
             s = s[..stemLen] + ext;
         }

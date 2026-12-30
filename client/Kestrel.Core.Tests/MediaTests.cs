@@ -79,6 +79,8 @@ public class MediaStoreTests
         Assert.Equal("application/vnd.rar", rar.Mime);
         Assert.True(MediaTypes.IsAllowed("file", "application/zip"));
         Assert.True(MediaTypes.IsAllowed("file", "application/vnd.rar"));
+        Assert.True(MediaTypes.IsAllowed("file", "application/octet-stream"));
+        Assert.False(MediaTypes.IsAllowed("image", "application/octet-stream"));
         Assert.False(MediaTypes.TryGet("archive.7z", out _));
         Assert.False(MediaTypes.TryGet("program.exe", out _));
         Assert.False(MediaTypes.IsAllowed("image", "video/mp4"));
@@ -86,6 +88,44 @@ public class MediaStoreTests
         Assert.Equal("photo.jpg", MediaTypes.CleanFileName(@"C:\Users\Ole\Pictures\photo.jpg"));
         Assert.Equal("clip.mp4", MediaTypes.CleanFileName("../../clip.mp4"));
         Assert.Equal("media", MediaTypes.CleanFileName("   "));
+
+        // Split parts have numbers 001 to 999. .zip and .rar parts keep their archive type.
+        Assert.True(MediaTypes.TryGet("backup.zip.001", out var zipPart));
+        Assert.Equal("file", zipPart.Kind);
+        Assert.Equal("application/zip", zipPart.Mime);
+        Assert.True(MediaTypes.TryGet("BACKUP.ZIP.999", out var zipLast));
+        Assert.Equal("file", zipLast.Kind);
+        Assert.Equal("application/zip", zipLast.Mime);
+        Assert.True(MediaTypes.TryGet("photos.RAR.042", out var rarPart));
+        Assert.Equal("file", rarPart.Kind);
+        Assert.Equal("application/vnd.rar", rarPart.Mime);
+        // Other split parts are plain files: name.001, name.7z.001, name.mp4.001.
+        Assert.True(MediaTypes.TryGet("Backup.001", out var plainFirst));
+        Assert.Equal("file", plainFirst.Kind);
+        Assert.Equal("application/octet-stream", plainFirst.Mime);
+        Assert.True(MediaTypes.TryGet("Backup.999", out var plainLast));
+        Assert.Equal("file", plainLast.Kind);
+        Assert.Equal("application/octet-stream", plainLast.Mime);
+        Assert.True(MediaTypes.TryGet("archive.7z.001", out var sevenZipPart));
+        Assert.Equal("file", sevenZipPart.Kind);
+        Assert.Equal("application/octet-stream", sevenZipPart.Mime);
+        Assert.True(MediaTypes.TryGet("movie.mp4.001", out var videoPart));
+        Assert.Equal("file", videoPart.Kind);
+        Assert.Equal("application/octet-stream", videoPart.Mime);
+        // Part numbers must be 3 digits from 001 to 999.
+        Assert.False(MediaTypes.TryGet("backup.zip.000", out _));
+        Assert.False(MediaTypes.TryGet("backup.zip.01", out _));
+        Assert.False(MediaTypes.TryGet("backup.zip.1000", out _));
+        Assert.False(MediaTypes.TryGet("backup.zip.abc", out _));
+        Assert.False(MediaTypes.TryGet(".001", out _));
+        Assert.Equal("archive.zip.007", MediaTypes.CleanFileName(@"C:\Users\Ole\archive.zip.007"));
+        Assert.Equal("Backup.003", MediaTypes.CleanFileName("Backup.003"));
+        var longZipPart = MediaTypes.CleanFileName(new string('a', 140) + ".zip.007");
+        Assert.Equal(120, longZipPart.Length);
+        Assert.EndsWith(".zip.007", longZipPart);
+        var longPlainPart = MediaTypes.CleanFileName(new string('a', 140) + ".007");
+        Assert.Equal(120, longPlainPart.Length);
+        Assert.EndsWith(".007", longPlainPart);
     }
 }
 
@@ -274,6 +314,53 @@ public class MediaMessengerTests
         // The sender keeps the archive messages in the history.
         Assert.Equal(2, alice.Store.Contacts[0].Messages.Count);
         Assert.All(alice.Store.Contacts[0].Messages, m => Assert.True(m.IsMedia));
+    }
+
+    [Fact]
+    public async Task SplitArchivePartsAreSentAndReceived()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        // One ZIP part needs two chunks. The other parts are small.
+        var zipPart1 = MakeFile(MediaLimits.ChunkBytes + 123, "SECRET_SPLIT_ZIP_ONE");
+        var zipPart2 = MakeFile(2048, "SECRET_SPLIT_ZIP_TWO");
+        var rarPart1 = MakeFile(4096, "SECRET_SPLIT_RAR");
+        var plainPart1 = MakeFile(1024, "SECRET_SPLIT_PLAIN");
+        var sevenZipPart1 = MakeFile(3072, "SECRET_SPLIT_7Z");
+        await alice.Messenger.SendMediaAsync(bobInAlice, zipPart1, "file", "backup.zip.001", "application/zip");
+        await alice.Messenger.SendMediaAsync(bobInAlice, zipPart2, "file", "backup.zip.002", "application/zip");
+        await alice.Messenger.SendMediaAsync(bobInAlice, rarPart1, "file", "photos.rar.001", "application/vnd.rar");
+        await alice.Messenger.SendMediaAsync(bobInAlice, plainPart1, "file", "Backup.001", MediaTypes.SplitPartMime);
+        await alice.Messenger.SendMediaAsync(bobInAlice, sevenZipPart1, "file", "archive.7z.001", MediaTypes.SplitPartMime);
+
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Equal(5, got.Messages.Count);
+        var expected = new[]
+        {
+            (Name: "backup.zip.001", Mime: "application/zip", Data: zipPart1),
+            (Name: "backup.zip.002", Mime: "application/zip", Data: zipPart2),
+            (Name: "photos.rar.001", Mime: "application/vnd.rar", Data: rarPart1),
+            (Name: "Backup.001", Mime: "application/octet-stream", Data: plainPart1),
+            (Name: "archive.7z.001", Mime: "application/octet-stream", Data: sevenZipPart1),
+        };
+        for (var i = 0; i < expected.Length; i++)
+        {
+            var message = got.Messages[i].Message;
+            Assert.Equal("file", message.Kind);
+            Assert.Equal(expected[i].Name, message.FileName);
+            Assert.Equal(expected[i].Mime, message.Mime);
+            Assert.Equal(expected[i].Data.Length, message.Size);
+            Assert.Equal(expected[i].Data, bob.Media.Read(message.MediaId));
+            Assert.True(message.IsMedia);
+        }
+        Assert.Equal(5, alice.Store.Contacts[0].Messages.Count);
     }
 
     [Fact]

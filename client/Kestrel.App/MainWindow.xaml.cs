@@ -1219,13 +1219,14 @@ public partial class MainWindow : Window
     private async void MediaButton_Click(object sender, RoutedEventArgs e)
     {
         if ((_selected is null && _selectedGroup is null) || _messenger is null || _mediaStore is null) return;
+        var splitParts = MediaTypes.SplitPartPickerPatterns;
         var dlg = new OpenFileDialog
         {
-            Title = "Send image, video, ZIP or RAR file",
-            Filter = "Images, videos and files|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi;*.zip;*.rar|" +
+            Title = "Send image, video, ZIP or RAR file, including split parts",
+            Filter = "Images, videos and files|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi;*.zip;*.rar;" + splitParts + "|" +
                      "Images|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff|" +
                      "Videos|*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi|" +
-                     "ZIP and RAR files|*.zip;*.rar",
+                     "ZIP and RAR files, including split parts|*.zip;*.rar;" + splitParts,
             CheckFileExists = true,
             Multiselect = false,
         };
@@ -1233,7 +1234,7 @@ public partial class MainWindow : Window
         var path = dlg.FileName;
         if (!MediaTypes.TryGet(Path.GetFileName(path), out var info))
         {
-            StatusText.Text = "This file type is not supported. Use a common image, video, ZIP or RAR file.";
+            StatusText.Text = "This file type is not supported. Use a common image, video, ZIP or RAR file. Split archive parts such as name.zip.001 also work.";
             return;
         }
         FileInfo fileInfo;

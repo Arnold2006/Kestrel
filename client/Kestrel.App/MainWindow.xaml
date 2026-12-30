@@ -330,7 +330,7 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <Button x:Name="MediaButton" Grid.Column="0" Content="+"
-                                    ToolTip="Send an image, video, ZIP or RAR file" Margin="0,0,10,0"
+                                    ToolTip="Send an image, video, ZIP or RAR file, or a split part" Margin="0,0,10,0"
                                     VerticalAlignment="Center" Style="{StaticResource RoundButton}"
                                     Click="MediaButton_Click" IsEnabled="False"/>
                             <TextBox x:Name="InputBox" Grid.Column="1" MinHeight="40" MaxLength="8000" TextWrapping="Wrap"

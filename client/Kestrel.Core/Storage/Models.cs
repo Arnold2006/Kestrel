@@ -44,7 +44,7 @@ public sealed class ChatMessage
     public bool FromMe { get; set; }
     public string Text { get; set; } = "";
     public long Timestamp { get; set; }
-    /// <summary>"text", "image", "video" or "file" (ZIP or RAR archive).</summary>
+    /// <summary>"text", "image", "video" or "file" (ZIP or RAR archive, including split parts).</summary>
     public string Kind { get; set; } = "text";
     /// <summary>ID of the encrypted media file in the user folder.</summary>
     public string MediaId { get; set; } = "";

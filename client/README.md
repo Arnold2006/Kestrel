@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.9-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.10-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.9-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.10-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -167,7 +167,7 @@ The app needs an internet connection.
   member count. Click a group to open it. The group view shows the group
   name, the member list (`Members (N): ...`, with `(you)` for you) and a
   **Leave group** button. The member list is the group roster: it also
-  includes people who were invited and have not accepted yet. Each group message (text, image, video, ZIP or RAR file) is
+  includes people who were invited and have not accepted yet. Each group message (text, image, video, ZIP or RAR file, including split parts) is
   sealed separately for every other member through the normal one-to-one
   chat session, so the server sees only the same kind of sealed packets as
   for direct messages. Incoming group messages show the sender's name above
@@ -219,6 +219,13 @@ The app needs an internet connection.
   The file key comes from the account read key and the media ID through
   HKDF-SHA256; the file is sealed with XChaCha20-Poly1305. The relay
   only sees the same kind of opaque packets as for text.
+- Split parts: Kestrel accepts files that are split over more than one file,
+  with part numbers 001 to 999. Examples are `backup.zip.001`,
+  `backup.zip.002`, `photos.rar.001`, `backup.7z.001` and `backup.001`,
+  `backup.002`. `.zip.NNN` and `.rar.NNN` parts are archive files. Other
+  split parts are sent as plain files. Send all parts, one part per message.
+  On the other computer, save all parts to the same folder and open the
+  `.001` part with your archive tool.
 - Media viewer: images and videos open inside Kestrel. The app carries
   its own codecs, so it does not use the Windows codecs.
   - Images are decoded in memory with the bundled SkiaSharp codecs:
@@ -234,6 +241,7 @@ The app needs an internet connection.
   the sealed file and writes the original bytes to the place you pick.
   ZIP and RAR files are not opened inside Kestrel. Use **Save** (or **Save file**)
   to write the archive to disk, then open it with your own archive tool.
+  Split parts keep their names when saved, so all parts go into one folder.
   Delete asks first, then removes the message from the chat and deletes the
   sealed `.kmedia` file from your user folder. The other person keeps
   their own copy.
@@ -292,7 +300,11 @@ The app needs an internet connection.
 - Media: the encrypted media file is sealed in the user media folder;
   images, videos, ZIP and RAR files are sent in chunks below the relay packet limit,
   the receiver gets the same bytes, the vault keeps only message
-  details, and bad media input is rejected.
+  details, and bad media input is rejected. Split parts with 3-digit numbers
+  001 to 999 (`name.zip.001`, `name.rar.002`, `name.7z.001`, `name.001`) are
+  accepted. `.zip.NNN` and `.rar.NNN` parts keep their archive type. Other
+  parts are plain files. Part numbers `.000`, 1-digit or 4-digit numbers are
+  rejected. Long names keep the split part suffix.
 - Media delete: deleting a sealed media file removes it from the user
   folder, and deleting it again is safe.
 - Media limits and retry: the size limit covers a 500 MB file (854 chunks).
