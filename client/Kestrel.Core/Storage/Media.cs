@@ -82,13 +82,20 @@ public static class MediaTypes
 
 public static class MediaLimits
 {
+    /// <summary>Largest file, in whole megabytes, that a user can send in one message.</summary>
+    public const int MaxMediaMegabytes = 500;
+
     /// <summary>Largest file a user can send in one message.</summary>
-    public const long MaxMediaBytes = 50L * 1024 * 1024;
+    public const long MaxMediaBytes = MaxMediaMegabytes * 1024L * 1024;
 
     /// <summary>Raw bytes in one encrypted transfer packet. One packet stays below the server 1 MiB limit.</summary>
     public const int ChunkBytes = 600 * 1024;
 
-    public const int MaxChunks = 100;
+    /// <summary>Most chunks a file at <see cref="MaxMediaBytes"/> needs.</summary>
+    public const int MaxChunks = (int)((MaxMediaBytes + ChunkBytes - 1) / ChunkBytes);
+
+    /// <summary>Wait time before a full receiver mailbox is tried again.</summary>
+    public const int MailboxFullRetrySeconds = 3;
 }
 
 public sealed class MediaStoreException : Exception

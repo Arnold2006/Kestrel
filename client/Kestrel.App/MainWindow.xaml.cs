@@ -1242,7 +1242,7 @@ public partial class MainWindow : Window
         }
         if (fileInfo.Length > MediaLimits.MaxMediaBytes)
         {
-            StatusText.Text = "The file is too large. Use a file up to 50 MB.";
+            StatusText.Text = $"The file is too large. Use a file up to {MediaLimits.MaxMediaMegabytes} MB.";
             return;
         }
 
@@ -1253,33 +1253,56 @@ public partial class MainWindow : Window
         var kindText = kind == "video" ? "Video" : "Image";
         var fileName = fileInfo.Name;
         var mime = info.Mime;
+        OutgoingMedia? transfer = null;
+        var sent = false;
         try
         {
             var bytes = await File.ReadAllBytesAsync(path);
             // Seal the file and prepare the transfer off the UI thread.
-            var transfer = await Task.Run(() => group is not null
+            transfer = await Task.Run(() => group is not null
                 ? messenger.PrepareGroupMedia(group, bytes, kind, fileName, mime, "")
                 : messenger.PrepareMedia(contact!, bytes, kind, fileName, mime, ""));
             var total = transfer.TotalChunks;
             while (transfer.SentChunks < total)
             {
-                if (_store is null || _messenger is null) return;
+                // Stop when the user locked or logged in again during a wait.
+                if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
+                var mailboxFull = false;
                 // Take the send lock for one chunk only, then let other sends go.
                 await _netLock.WaitAsync();
                 try
                 {
-                    if (_store is null || _messenger is null) return;
-                    if (group is not null) await messenger.SendNextGroupMediaChunkAsync(transfer);
-                    else await messenger.SendNextMediaChunkAsync(transfer);
+                    if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
+                    try
+                    {
+                        if (group is not null) await messenger.SendNextGroupMediaChunkAsync(transfer);
+                        else await messenger.SendNextMediaChunkAsync(transfer);
+                    }
+                    catch (RelayException ex) when (ex.StatusCode == 507)
+                    {
+                        // The receiver mailbox is full. Release the lock and wait for it to drain.
+                        mailboxFull = true;
+                    }
                 }
                 finally
                 {
                     _netLock.Release();
                 }
+                if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
+                if (mailboxFull)
+                {
+                    if (MainPanel.Visibility == Visibility.Visible)
+                        StatusText.Text = (group is not null
+                            ? "Waiting for group members… "
+                            : "Waiting for the other person… ") + $"{transfer.SentChunks}/{total}";
+                    await Task.Delay(TimeSpan.FromSeconds(MediaLimits.MailboxFullRetrySeconds));
+                    continue;
+                }
                 if (MainPanel.Visibility == Visibility.Visible)
                     StatusText.Text = $"Sending {kindText.ToLowerInvariant()}… {transfer.SentChunks}/{total}";
                 await Task.Yield();
             }
+            if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
             RefreshMessages();
             if (group is not null)
                 StatusText.Text = transfer.SentMembers == transfer.TotalMembers
@@ -1287,10 +1310,15 @@ public partial class MainWindow : Window
                     : $"{kindText} sent to {transfer.SentMembers} of {transfer.TotalMembers} members.";
             else
                 StatusText.Text = kindText + " sent.";
+            sent = true;
         }
         catch (Exception ex)
         {
             StatusText.Text = kindText + " not sent: " + ex.Message;
+        }
+        finally
+        {
+            if (!sent && transfer is not null) messenger.CancelMedia(transfer);
         }
     }
 

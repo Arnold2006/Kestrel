@@ -31,13 +31,13 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.5-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.6-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet.
 
 ## Install
 
-1. Run `Kestrel-0.9.5-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.6-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -197,7 +197,7 @@ The app needs an internet connection.
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
 - Padding: messages are padded to 256-byte buckets.
-- Images and videos: click the round **+** button, pick a file (up to 50 MB),
+- Images and videos: click the round **+** button, pick a file (up to 500 MB),
   and Kestrel sends it as ordered encrypted chunks. The receiver joins
   the chunks and saves one sealed file `<base>\<username>\media\<id>.kmedia`.
   The file key comes from the account read key and the media ID through
@@ -275,6 +275,10 @@ The app needs an internet connection.
   details, and bad media input is rejected.
 - Media delete: deleting a sealed media file removes it from the user
   folder, and deleting it again is safe.
+- Media limits and retry: the size limit covers a 500 MB file (854 chunks).
+  When a mailbox is full, a direct or group sender waits and sends the same
+  chunk again after the receiver fetches. A group member mailbox stays on the
+  same chunk. Incomplete incoming media is dropped after 6 idle hours.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
 - Users: the user folder is `<base>\<username>`; two users log in with
@@ -300,8 +304,12 @@ Run `dotnet test` to check them on your computer.
   That is the next server step.
 - There is no message delivery receipt and no offline queue limit
   warning in the app.
-- A media file is limited to 50 MB. A transfer that is cut in the middle
-  by closing the app does not continue after restart.
+- A media file is limited to 500 MB and is sent as up to 854 encrypted
+  parts. The server mailbox holds 64 MB, so when it is full Kestrel waits
+  and tries again. Both people must keep Kestrel open until the file is
+  complete. A transfer that is cut in the middle by closing the app does not
+  continue after restart. The server must also return waiting packets in
+  small batches (see `server/README.md`).
 - Groups have no add-member or remove-member button yet. You choose the
   contacts when you make a group. Other people can decline an invite or
   leave the group. A group holds up to 50 members. There is no unblock

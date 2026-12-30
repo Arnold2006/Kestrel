@@ -372,6 +372,54 @@ public class GroupTests
     }
 
     [Fact]
+    public async Task GroupImageWaitsWhenAMemberMailboxIsFull()
+    {
+        using var s = await MakeGroupAsync();
+        s.Relay.MaxMessagesPerMailbox = 2;
+        var image = FakeJpeg(9, 2 * MediaLimits.ChunkBytes + 512);
+        var transfer = s.Alice.Messenger.PrepareGroupMedia(s.Group, image, "image", "pic.jpg", "image/jpeg", "");
+        Assert.Equal(3, transfer.TotalChunks);
+        Assert.Null(await s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer));
+        Assert.Null(await s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer));
+
+        // Both member mailboxes are full. The same chunk is tried again after they fetch.
+        var ex = await Assert.ThrowsAsync<RelayException>(() =>
+            s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer));
+        Assert.Equal(507, ex.StatusCode);
+        Assert.Equal(2, transfer.SentChunks);
+        Assert.Empty((await s.Bob.Messenger.ReceiveAsync()).GroupMessages);
+        Assert.Empty((await s.Cara.Messenger.ReceiveAsync()).GroupMessages);
+
+        var done = await s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer);
+        Assert.NotNull(done);
+        Assert.Equal(3, transfer.SentChunks);
+        Assert.Equal(2, transfer.SentMembers);
+        foreach (var member in new[] { s.Bob, s.Cara })
+        {
+            var got = await member.Messenger.ReceiveAsync();
+            var received = Assert.Single(got.GroupMessages);
+            Assert.Equal(image, member.Media.Read(received.Message.MediaId));
+        }
+    }
+
+    [Fact]
+    public async Task GroupImageStopsAfterLeave()
+    {
+        using var s = await MakeGroupAsync();
+        var image = FakeJpeg(11, MediaLimits.ChunkBytes + 100);
+        var transfer = s.Alice.Messenger.PrepareGroupMedia(s.Group, image, "image", "pic.jpg", "image/jpeg", "");
+        Assert.Equal(2, transfer.TotalChunks);
+        Assert.Null(await s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer));
+        var deposited = s.Relay.Deposited.Count;
+
+        Assert.NotNull(Group.Leave(s.Alice.Store, s.Group.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            s.Alice.Messenger.SendNextGroupMediaChunkAsync(transfer));
+        Assert.Equal(deposited, s.Relay.Deposited.Count);
+        Assert.Equal(1, transfer.SentChunks);
+    }
+
+    [Fact]
     public async Task FailedGroupInviteRetriesAfterBackoff()
     {
         using var relay = new FakeRelay();

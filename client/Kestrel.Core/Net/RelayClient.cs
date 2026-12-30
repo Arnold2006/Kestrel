@@ -44,7 +44,8 @@ public sealed class RelayClient : IDisposable
             }
             handler = s;
         }
-        _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+        // A large media transfer can return several chunks in one fetch over Tor.
+        _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(180) };
     }
 
     public async Task CreateMailboxAsync(string mailboxId, string readKeyHex, CancellationToken ct = default)

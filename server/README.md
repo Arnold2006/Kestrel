@@ -49,4 +49,25 @@ sudo cat /var/lib/tor/kestral/hostname
 ```
 
 The server listens on loopback only (`127.0.0.1:8422` by default). Its config
-file is `/etc/kestral/kestral-server.conf`.
+file is `/etc/kestral/kestral-server.conf`. By default a mailbox holds up to
+64 MiB and 5000 packets. Each fetch returns at most 8 packets, so large files
+from Kestrel arrive over several fetches. The rest stay in the mailbox for the
+next fetch.
+
+## Update an installed server
+
+1. Build the new binary: `./build.sh amd64`.
+2. Copy `kestral-server-amd64` to the server as `/tmp/kestral-server`.
+3. Optional: keep a copy of the old binary for rollback:
+   `sudo cp /opt/kestral/bin/kestral-server /root/kestral-server.old`.
+4. On the server, install it and restart the service:
+
+   ```
+   sudo install -m 0750 -o root -g kestral /tmp/kestral-server /opt/kestral/bin/kestral-server
+   sudo systemctl restart kestral-server
+   ```
+
+5. Check the service: `systemctl status kestral-server`.
+
+A Kestrel client that sends files above 64 MB needs this server update to
+fetch the file in batches.

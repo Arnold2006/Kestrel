@@ -54,6 +54,7 @@ public sealed class Messenger
 {
     private const string ContactRequestType = "contact_request";
     private const int MaxExtraRatchets = 4;
+    private static readonly TimeSpan PendingMediaTimeout = TimeSpan.FromHours(6);
     private readonly StoreData _store;
     private readonly RelayClient _relay;
     private readonly Action _save;
@@ -89,6 +90,7 @@ public sealed class Messenger
         public long Timestamp;
         public string Caption = "";
         public int Total;
+        public DateTimeOffset LastActivity;
         public Dictionary<int, byte[]> Chunks = new();
     }
 
@@ -157,7 +159,8 @@ public sealed class Messenger
         string mime, string caption)
     {
         if (data is null || data.Length == 0) throw new ArgumentException("The file is empty.");
-        if (data.Length > MediaLimits.MaxMediaBytes) throw new ArgumentException("The file is too large. Use a file up to 50 MB.");
+        if (data.Length > MediaLimits.MaxMediaBytes)
+            throw new ArgumentException($"The file is too large. Use a file up to {MediaLimits.MaxMediaMegabytes} MB.");
         if (!MediaTypes.IsAllowed(kind, mime)) throw new ArgumentException("This file type is not supported.");
         if (_media is null) throw new InvalidOperationException("Media storage is not ready.");
 
@@ -187,6 +190,15 @@ public sealed class Messenger
             transfer.SentMembers = others;
         }
         return transfer;
+    }
+
+    /// <summary>Delete the sealed copy of a prepared transfer when it was not sent.</summary>
+    public void CancelMedia(OutgoingMedia transfer)
+    {
+        if (transfer is null) throw new ArgumentNullException(nameof(transfer));
+        if (_media is null || !MediaStore.IsValidMediaId(transfer.MediaId)) return;
+        if (_store.IsMediaUsed(transfer.MediaId)) return;
+        try { _media.Delete(transfer.MediaId); } catch { /* best effort */ }
     }
 
     /// <summary>
@@ -253,6 +265,7 @@ public sealed class Messenger
     {
         if (transfer is null) throw new ArgumentNullException(nameof(transfer));
         var group = transfer.Group ?? throw new InvalidOperationException("This is not a group transfer.");
+        if (!_store.Groups.Contains(group)) throw new InvalidOperationException("The group is not in your list.");
         if (transfer.SentChunks >= transfer.TotalChunks) return null;
 
         if (transfer.SentChunks == 0)
@@ -325,6 +338,12 @@ public sealed class Messenger
                 _save();
                 throw;
             }
+            catch (RelayException ex) when (ex.StatusCode == 507)
+            {
+                // Retry this chunk for the group when a member mailbox is full.
+                _save();
+                throw;
+            }
             catch (Exception ex)
             {
                 lastError = ex;
@@ -364,10 +383,26 @@ public sealed class Messenger
         string caption = "", Action<int, int>? progress = null, CancellationToken ct = default)
     {
         var transfer = PrepareMedia(contact, data, kind, fileName, mime, caption);
-        while (transfer.SentChunks < transfer.TotalChunks)
+        try
         {
-            await SendNextMediaChunkAsync(transfer, ct).ConfigureAwait(false);
-            progress?.Invoke(transfer.SentChunks, transfer.TotalChunks);
+            while (transfer.SentChunks < transfer.TotalChunks)
+            {
+                try
+                {
+                    await SendNextMediaChunkAsync(transfer, ct).ConfigureAwait(false);
+                }
+                catch (RelayException ex) when (ex.StatusCode == 507)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(MediaLimits.MailboxFullRetrySeconds), ct).ConfigureAwait(false);
+                    continue;
+                }
+                progress?.Invoke(transfer.SentChunks, transfer.TotalChunks);
+            }
+        }
+        catch
+        {
+            CancelMedia(transfer);
+            throw;
         }
     }
 
@@ -787,6 +822,7 @@ public sealed class Messenger
     {
         var result = new ReceiveResult();
         var packets = await _relay.FetchAsync(Account.MailboxId, Account.ReadKey, ct).ConfigureAwait(false);
+        PrunePendingMedia();
         if (packets.Count == 0) return result;
 
         var state = new ReceiveState();
@@ -832,6 +868,13 @@ public sealed class Messenger
             _save();
         }
         return result;
+    }
+
+    private void PrunePendingMedia()
+    {
+        var cutoff = _now() - PendingMediaTimeout;
+        foreach (var key in _pendingMedia.Where(x => x.Value.LastActivity < cutoff).Select(x => x.Key).ToList())
+            _pendingMedia.Remove(key);
     }
 
     private void HandlePreKey(ParsedPacket parsed, ReceiveState state, ref bool modified)
@@ -1247,6 +1290,7 @@ public sealed class Messenger
                 Total = env.Total,
                 Timestamp = env.Timestamp,
                 Caption = (env.Caption ?? "").Trim(),
+                LastActivity = _now(),
             };
             if (pending.Caption.Length > 1000) pending.Caption = pending.Caption[..1000];
             _pendingMedia[key] = pending;
@@ -1258,6 +1302,7 @@ public sealed class Messenger
             throw new FormatException("Media chunks do not match.");
         }
 
+        pending.LastActivity = _now();
         if (pending.Chunks.ContainsKey(env.Index)) return; // duplicate chunk
         pending.Chunks[env.Index] = data;
         if (pending.Chunks.Count < pending.Total) return;
@@ -1270,6 +1315,8 @@ public sealed class Messenger
             var offset = i * MediaLimits.ChunkBytes;
             Buffer.BlockCopy(chunk, 0, all, offset, chunk.Length);
         }
+        // Release the chunks before the file is sealed, so a 500 MB file does not need two copies.
+        pending.Chunks.Clear();
         _pendingMedia.Remove(key);
         try
         {

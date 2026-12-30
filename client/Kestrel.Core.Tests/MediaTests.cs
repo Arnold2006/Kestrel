@@ -98,7 +98,7 @@ public class MediaMessengerTests
         }
     }
 
-    private static TestUser NewUser(string name, string relayUrl)
+    private static TestUser NewUser(string name, string relayUrl, Func<DateTimeOffset>? clock = null)
     {
         var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-tests-" + Guid.NewGuid().ToString("N"));
         var vault = new Vault(Path.Combine(dir, "kestrel.vault"));
@@ -109,7 +109,7 @@ public class MediaMessengerTests
         var relay = new RelayClient(relayUrl);
         var media = new MediaStore(dir, account.ReadKey);
         var messenger = new Messenger(store, relay,
-            () => vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(store)), media);
+            () => vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(store)), media, clock);
         return new TestUser
         {
             Account = account,
@@ -300,6 +300,104 @@ public class MediaMessengerTests
         Assert.Equal("Between the chunks", got.Messages[0].Message.Text);
         Assert.Equal("image", got.Messages[1].Message.Kind);
         Assert.Equal(image, bob.Media.Read(got.Messages[1].Message.MediaId));
+    }
+
+    [Fact]
+    public void MediaLimitsCoverA500MbFile()
+    {
+        Assert.Equal(500, MediaLimits.MaxMediaMegabytes);
+        Assert.Equal(500L * 1024 * 1024, MediaLimits.MaxMediaBytes);
+        var needed = (int)((MediaLimits.MaxMediaBytes + MediaLimits.ChunkBytes - 1) / MediaLimits.ChunkBytes);
+        Assert.Equal(854, needed);
+        Assert.Equal(MediaLimits.MaxChunks, needed);
+        Assert.True((long)MediaLimits.MaxChunks * MediaLimits.ChunkBytes >= MediaLimits.MaxMediaBytes);
+        Assert.True((long)(MediaLimits.MaxChunks - 1) * MediaLimits.ChunkBytes < MediaLimits.MaxMediaBytes);
+    }
+
+    [Fact]
+    public async Task MailboxFullLeavesChunkToRetry()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        relay.MaxMessagesPerMailbox = 2;
+        var image = MakeFile(3 * MediaLimits.ChunkBytes + 100, "SECRET_RETRY_MARKER");
+        var transfer = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        Assert.Equal(4, transfer.TotalChunks);
+
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        var ex = await Assert.ThrowsAsync<RelayException>(() =>
+            alice.Messenger.SendNextMediaChunkAsync(transfer));
+        Assert.Equal(507, ex.StatusCode);
+        Assert.Equal(2, transfer.SentChunks);
+
+        // The receiver drains the mailbox. The same chunk can then be sent again.
+        var first = await bob.Messenger.ReceiveAsync();
+        Assert.Empty(first.Messages);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        var done = await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        Assert.NotNull(done);
+        Assert.Equal(4, transfer.SentChunks);
+
+        var second = await bob.Messenger.ReceiveAsync();
+        var received = Assert.Single(second.Messages);
+        Assert.Equal(image, bob.Media.Read(received.Message.MediaId));
+    }
+
+    [Fact]
+    public async Task IncompleteIncomingMediaIsDroppedAfterIdleTime()
+    {
+        using var relay = new FakeRelay();
+        var now = DateTimeOffset.UtcNow;
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl, () => now);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var image = MakeFile(2 * MediaLimits.ChunkBytes + 100, "SECRET_IDLE_MARKER");
+        var transfer = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        Assert.Equal(3, transfer.TotalChunks);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+
+        // After a long idle time, the first chunk is dropped. The later chunks cannot complete it.
+        now += TimeSpan.FromHours(7);
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        Assert.False(bob.Store.IsMediaUsed(transfer.MediaId));
+    }
+
+    [Fact]
+    public async Task CancelMediaRemovesOnlyUnsentFiles()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var image = MakeFile(4096, "SECRET_CANCEL_MARKER");
+        var unsent = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        Assert.True(alice.Media.Exists(unsent.MediaId));
+        alice.Messenger.CancelMedia(unsent);
+        Assert.False(alice.Media.Exists(unsent.MediaId));
+
+        var sent = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        Assert.NotNull(await alice.Messenger.SendNextMediaChunkAsync(sent));
+        alice.Messenger.CancelMedia(sent);
+        Assert.True(alice.Media.Exists(sent.MediaId));
     }
 
     [Fact]

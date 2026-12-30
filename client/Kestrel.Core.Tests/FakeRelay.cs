@@ -23,6 +23,7 @@ public sealed class FakeRelay : IDisposable
     private readonly object _lock = new();
     private readonly CancellationTokenSource _cts = new();
     public int MaxPacketBytes = 1048576;
+    public int MaxMessagesPerMailbox = 0;
     public List<byte[]> Deposited = new();
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -150,6 +151,8 @@ public sealed class FakeRelay : IDisposable
                 if (body.Length == 0) return (400, Json(new { error = "empty message" }), "application/json");
                 if (body.Length > MaxPacketBytes)
                     return (413, Json(new { error = "message too big" }), "application/json");
+                if (MaxMessagesPerMailbox > 0 && box.Messages.Count >= MaxMessagesPerMailbox)
+                    return (507, Json(new { error = "mailbox is full" }), "application/json");
                 box.Messages.Add((byte[])body.Clone());
                 Deposited.Add((byte[])body.Clone());
                 return (201, Json(new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }), "application/json");

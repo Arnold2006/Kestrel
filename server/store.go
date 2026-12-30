@@ -27,9 +27,10 @@ var (
 )
 
 const (
-	authFile      = "read_key.sha256"
-	heartbeatFile = "heartbeat"
-	msgPrefix     = "m-"
+	authFile           = "read_key.sha256"
+	heartbeatFile      = "heartbeat"
+	msgPrefix          = "m-"
+	fetchBatchMessages = 8
 )
 
 type Message struct {
@@ -221,6 +222,9 @@ func (s *Store) Fetch(id string, readKey []byte) ([]Message, error) {
 			return nil, err
 		}
 		out = append(out, Message{Created: info.ModTime(), Data: data})
+		if len(out) >= fetchBatchMessages {
+			break
+		}
 	}
 	return out, nil
 }

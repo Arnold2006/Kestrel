@@ -5,9 +5,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>12.0</LangVersion>
-    <Version>0.9.5</Version>
-    <FileVersion>0.9.5.0</FileVersion>
-    <InformationalVersion>0.9.5</InformationalVersion>
+    <Version>0.9.6</Version>
+    <FileVersion>0.9.6.0</FileVersion>
+    <InformationalVersion>0.9.6</InformationalVersion>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <!-- DPAPI is Windows-only. Kestrel is a Windows 11 client. -->
     <NoWarn>$(NoWarn);CA1416</NoWarn>

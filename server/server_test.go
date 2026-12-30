@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -139,6 +140,75 @@ func TestMailboxFlow(t *testing.T) {
 	_ = json.Unmarshal(out, &got)
 	if len(got.Messages) != 0 {
 		t.Fatalf("messages were not deleted: %d", len(got.Messages))
+	}
+}
+
+func TestFetchReturnsPacketsInBatches(t *testing.T) {
+	_, _, ts := testServer(t, time.Hour)
+	id := randHex64(t)
+	key := hex.EncodeToString(bytes.Repeat([]byte{0x44}, 32))
+	auth := map[string]string{readKeyHeader: key}
+	body, _ := json.Marshal(map[string]string{"read_key": key})
+	if resp, _ := doReq(t, "PUT", ts.URL+"/v1/mailboxes/"+id, body, nil); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %d", resp.StatusCode)
+	}
+
+	total := fetchBatchMessages + 3
+	for i := 0; i < total; i++ {
+		resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages",
+			[]byte(fmt.Sprintf("packet-%02d", i)), nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("deposit %d: %d", i, resp.StatusCode)
+		}
+	}
+
+	fetch := func() []string {
+		resp, out := doReq(t, "GET", ts.URL+"/v1/mailboxes/"+id+"/messages", nil, auth)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetch: %d", resp.StatusCode)
+		}
+		var got struct {
+			Messages []struct {
+				Data string `json:"data"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		list := make([]string, 0, len(got.Messages))
+		for _, m := range got.Messages {
+			b, err := base64.StdEncoding.DecodeString(m.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			list = append(list, string(b))
+		}
+		return list
+	}
+
+	seen := map[string]int{}
+	first := fetch()
+	if len(first) != fetchBatchMessages {
+		t.Fatalf("first fetch: got %d packets, want %d", len(first), fetchBatchMessages)
+	}
+	for _, p := range first {
+		seen[p]++
+	}
+	second := fetch()
+	if len(second) != 3 {
+		t.Fatalf("second fetch: got %d packets, want 3", len(second))
+	}
+	for _, p := range second {
+		seen[p]++
+	}
+	for i := 0; i < total; i++ {
+		p := fmt.Sprintf("packet-%02d", i)
+		if seen[p] != 1 {
+			t.Fatalf("packet %q delivered %d times", p, seen[p])
+		}
+	}
+	if third := fetch(); len(third) != 0 {
+		t.Fatalf("third fetch: got %d packets, want 0", len(third))
 	}
 }
 
