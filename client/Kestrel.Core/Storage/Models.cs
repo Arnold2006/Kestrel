@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Serialization;
 using Kestrel.Core.Crypto;
 
@@ -17,6 +18,8 @@ public sealed class AccountData
     public uint OneTimePreKeyId { get; set; } = 1;
     public string OneTimePreKeyPublic { get; set; } = "";
     public string OneTimePreKeySecret { get; set; } = "";
+    /// <summary>Media ID of the profile picture in this user's sealed media folder. Empty means no picture.</summary>
+    public string AvatarId { get; set; } = "";
 }
 
 public sealed class ChatMessage
@@ -31,6 +34,9 @@ public sealed class ChatMessage
     public string FileName { get; set; } = "";
     public string Mime { get; set; } = "";
     public long Size { get; set; }
+    /// <summary>Group messages only: user ID and name of the sender.</summary>
+    public string FromUserId { get; set; } = "";
+    public string SenderName { get; set; } = "";
 
     [JsonIgnore] public bool IsMedia => Kind is "image" or "video";
 }
@@ -47,9 +53,20 @@ public sealed class Contact
     public string OneTimePreKey { get; set; } = "";
     public uint OneTimePreKeyId { get; set; }
     public RatchetState? Ratchet { get; set; }
+    /// <summary>Extra chat sessions kept when both sides start a session at the
+    /// same time. Sends use Ratchet. Incoming packets try every session.</summary>
+    public List<RatchetState> ExtraRatchets { get; set; } = new();
     public List<ChatMessage> Messages { get; set; } = new();
     /// <summary>True while Kestrel must send this contact a request with your invite.</summary>
     public bool ContactRequestPending { get; set; }
+    /// <summary>Media ID of this contact's profile picture in your sealed media folder. Empty means no picture.</summary>
+    public string AvatarId { get; set; } = "";
+    /// <summary>The contact's profile picture ID that this copy matches.</summary>
+    public string AvatarVersion { get; set; } = "";
+    /// <summary>True while Kestrel must send your profile picture to this contact.</summary>
+    public bool ProfilePending { get; set; }
+    /// <summary>True for a group member kept only to seal group traffic. Not shown as a contact.</summary>
+    public bool GroupOnly { get; set; }
 
     /// <summary>Make a contact from a checked invite. Hex fields are stored in lowercase.</summary>
     public static Contact FromInvite(Invite invite, string? name = null)
@@ -73,6 +90,7 @@ public sealed class Contact
             SignedPreKeyId = invite.SignedPreKeyId,
             OneTimePreKey = invite.OneTimePreKey.ToLowerInvariant(),
             OneTimePreKeyId = invite.OneTimePreKeyId,
+            ProfilePending = true,
         };
     }
 
@@ -90,11 +108,253 @@ public sealed class Contact
     };
 }
 
+/// <summary>One group invite that waits for the user to accept or decline it.</summary>
+public sealed class GroupInvite
+{
+    public string GroupId { get; set; } = "";
+    public string GroupName { get; set; } = "";
+    public string CreatorUserId { get; set; } = "";
+    public string CreatorName { get; set; } = "";
+    public long CreatedAt { get; set; }
+    public long ReceivedAt { get; set; }
+    public List<Invite> Members { get; set; } = new();
+    /// <summary>User IDs of members who left. Stale invite updates must not add them back.</summary>
+    public List<string> LeftUserIds { get; set; } = new();
+}
+
+/// <summary>A notice to send to the other members after a decline or a leave.</summary>
+public sealed class GroupLeaveNotice
+{
+    public string GroupId { get; set; } = "";
+    /// <summary>Other members that still must get the notice.</summary>
+    public List<Invite> Members { get; set; } = new();
+}
+
+/// <summary>
+/// A group chat. The creator picks contacts from their contact list. Every
+/// member gets the group invite and each group message in a sealed packet
+/// through the normal one-to-one session, so the server sees no group data.
+/// A group is only added to your list after you accept the invite.
+/// </summary>
+public sealed class Group
+{
+    public const int MaxMembers = 50;
+    public const int MaxNameLength = 60;
+
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string CreatorUserId { get; set; } = "";
+    public long CreatedAt { get; set; }
+    /// <summary>All members, including the account owner. Each entry holds the member's public invite bundle.</summary>
+    public List<Invite> Members { get; set; } = new();
+    /// <summary>User IDs of members that must still get the group invite.</summary>
+    public List<string> PendingInvites { get; set; } = new();
+    /// <summary>User IDs of members who left. Stale invite updates must not add them back.</summary>
+    public List<string> LeftUserIds { get; set; } = new();
+    public List<ChatMessage> Messages { get; set; } = new();
+
+    /// <summary>Display name of one member. Falls back to "Member" for a bad entry.</summary>
+    public string MemberName(string? userId)
+    {
+        var member = Members.FirstOrDefault(m => string.Equals(m.UserId, userId, StringComparison.OrdinalIgnoreCase));
+        return DisplayName(member);
+    }
+
+    public static string DisplayName(Invite? member)
+    {
+        var name = CleanText(member?.Name, 40);
+        return name.Length > 0 ? name : "Member";
+    }
+
+    public bool HasMember(string? userId) =>
+        Members.Any(m => string.Equals(m.UserId, userId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Remove control characters, trim spaces and limit the text length.</summary>
+    public static string CleanText(string? value, int maxLength)
+    {
+        var raw = value ?? "";
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (!char.IsControl(ch)) sb.Append(ch);
+        }
+        var clean = sb.ToString().Trim();
+        if (clean.Length > maxLength) clean = clean[..maxLength].Trim();
+        return clean;
+    }
+
+    public static string CleanName(string? name) => CleanText(name, MaxNameLength);
+
+    /// <summary>Make a new group in the store. The owner is the first member.</summary>
+    public static Group Create(StoreData store, string? name, IReadOnlyList<Contact> members, long createdAt)
+    {
+        if (store.Account is null) throw new InvalidOperationException("No account loaded.");
+        var cleanName = CleanName(name);
+        if (cleanName.Length == 0) throw new ArgumentException("Write a group name.");
+        if (members is null || members.Count == 0) throw new ArgumentException("Choose at least one contact.");
+        if (members.Count + 1 > MaxMembers)
+            throw new ArgumentException($"A group can have up to {MaxMembers} members. Choose fewer contacts.");
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { store.Account.UserId };
+        var invites = new List<Invite> { AccountFactory.MakeInvite(store.Account) };
+        var pending = new List<string>();
+        foreach (var c in members)
+        {
+            if (c is null) throw new ArgumentException("Choose at least one contact.");
+            if (c.GroupOnly) throw new ArgumentException("Choose a contact from your contact list.");
+            if (!seen.Add(c.UserId)) throw new ArgumentException("Each contact can be added only once.");
+            var invite = c.ToInvite();
+            try { invite.Validate(); }
+            catch (FormatException) { throw new ArgumentException("A contact has a bad invite. Add the contact again."); }
+            invite.Name = CleanText(c.Name, 40);
+            if (invite.Name.Length == 0) invite.Name = "Contact";
+            invites.Add(invite);
+            pending.Add(c.UserId.ToLowerInvariant());
+        }
+
+        var group = new Group
+        {
+            Id = Bytes.BytesToHex(Bytes.Random(16)),
+            Name = cleanName,
+            CreatorUserId = store.Account.UserId.ToLowerInvariant(),
+            CreatedAt = createdAt,
+            Members = invites,
+            PendingInvites = pending,
+        };
+        store.Groups.Add(group);
+        return group;
+    }
+
+    /// <summary>Make hidden contact entries for group members that are not contacts yet.</summary>
+    public static void EnsurePeers(StoreData store, Group group) => EnsurePeers(store, group.Members);
+
+    public static void EnsurePeers(StoreData store, GroupInvite invite) => EnsurePeers(store, invite.Members);
+
+    private static void EnsurePeers(StoreData store, List<Invite> members)
+    {
+        if (store.Account is null) return;
+        var self = store.Account.UserId;
+        foreach (var member in members)
+        {
+            if (string.Equals(member.UserId, self, StringComparison.OrdinalIgnoreCase)) continue;
+            if (store.Contacts.Any(c => string.Equals(c.UserId, member.UserId, StringComparison.OrdinalIgnoreCase))) continue;
+            var peer = Contact.FromInvite(member, member.Name);
+            peer.UserId = member.UserId.ToLowerInvariant();
+            peer.GroupOnly = true;
+            peer.ProfilePending = false;
+            peer.ContactRequestPending = false;
+            store.Contacts.Add(peer);
+        }
+    }
+
+    /// <summary>Accept a pending invite. Returns the new group, or null when the invite is gone.</summary>
+    public static Group? AcceptInvite(StoreData store, string groupId, long now)
+    {
+        if (store.Account is null) return null;
+        groupId = (groupId ?? "").Trim().ToLowerInvariant();
+        var invite = store.GroupInvites.FirstOrDefault(i =>
+            string.Equals(i.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (invite is null) return null;
+        if (store.BlockedGroupIds.Any(x => string.Equals(x, groupId, StringComparison.OrdinalIgnoreCase))) return null;
+        if (store.Groups.Any(g => string.Equals(g.Id, groupId, StringComparison.OrdinalIgnoreCase))) return null;
+        store.GroupInvites.Remove(invite);
+        var group = new Group
+        {
+            Id = invite.GroupId.ToLowerInvariant(),
+            Name = CleanName(invite.GroupName),
+            CreatorUserId = invite.CreatorUserId.ToLowerInvariant(),
+            CreatedAt = invite.CreatedAt > 0 ? invite.CreatedAt : now,
+            Members = invite.Members,
+            LeftUserIds = invite.LeftUserIds,
+        };
+        if (group.Name.Length == 0) group.Name = "Group";
+        EnsurePeers(store, group);
+        store.Groups.Add(group);
+        return group;
+    }
+
+    /// <summary>
+    /// Decline a pending invite. The group stays out of your list, and new
+    /// invites for the same group are ignored. Returns the leave notice to
+    /// send to the other members, or null when the invite is gone.
+    /// </summary>
+    public static GroupLeaveNotice? DeclineInvite(StoreData store, string groupId)
+    {
+        if (store.Account is null) return null;
+        groupId = (groupId ?? "").Trim().ToLowerInvariant();
+        var invite = store.GroupInvites.FirstOrDefault(i =>
+            string.Equals(i.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (invite is null) return null;
+        store.GroupInvites.Remove(invite);
+        Block(store, invite.GroupId);
+        return AddLeaveNotice(store, invite.GroupId, invite.Members);
+    }
+
+    /// <summary>
+    /// Remove a group from your list. The group stays blocked, so a new invite
+    /// for the same group is ignored. Returns the leave notice to send to the
+    /// other members, or null when the group is gone.
+    /// </summary>
+    public static GroupLeaveNotice? Leave(StoreData store, string groupId)
+    {
+        if (store.Account is null) return null;
+        groupId = (groupId ?? "").Trim().ToLowerInvariant();
+        var group = store.Groups.FirstOrDefault(g =>
+            string.Equals(g.Id, groupId, StringComparison.OrdinalIgnoreCase));
+        if (group is null) return null;
+        store.Groups.Remove(group);
+        Block(store, group.Id);
+        return AddLeaveNotice(store, group.Id, group.Members);
+    }
+
+    private static void Block(StoreData store, string groupId)
+    {
+        var id = groupId.ToLowerInvariant();
+        if (!store.BlockedGroupIds.Any(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase)))
+            store.BlockedGroupIds.Add(id);
+    }
+
+    private static GroupLeaveNotice AddLeaveNotice(StoreData store, string groupId, List<Invite> members)
+    {
+        var self = store.Account?.UserId ?? "";
+        var others = members
+            .Where(m => !string.Equals(m.UserId, self, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var notice = new GroupLeaveNotice { GroupId = groupId.ToLowerInvariant(), Members = others };
+        if (others.Count > 0) store.PendingGroupLeaves.Add(notice);
+        return notice;
+    }
+}
+
 public sealed class StoreData
 {
     public int Version { get; set; } = 1;
     public AccountData? Account { get; set; }
     public List<Contact> Contacts { get; set; } = new();
+    public List<Group> Groups { get; set; } = new();
+    /// <summary>Group invites that wait for your Accept or Decline.</summary>
+    public List<GroupInvite> GroupInvites { get; set; } = new();
+    /// <summary>Group IDs you declined or left. New invites for these are ignored.</summary>
+    public List<string> BlockedGroupIds { get; set; } = new();
+    /// <summary>Leave notices that still must go to the other members.</summary>
+    public List<GroupLeaveNotice> PendingGroupLeaves { get; set; } = new();
+
+    /// <summary>True when a message or a profile picture still uses this media file.</summary>
+    public bool IsMediaUsed(string? mediaId)
+    {
+        if (string.IsNullOrWhiteSpace(mediaId)) return false;
+        if (string.Equals(Account?.AvatarId, mediaId, StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (var c in Contacts)
+        {
+            if (string.Equals(c.AvatarId, mediaId, StringComparison.OrdinalIgnoreCase)) return true;
+            if (c.Messages.Any(m => m.IsMedia && string.Equals(m.MediaId, mediaId, StringComparison.OrdinalIgnoreCase))) return true;
+        }
+        foreach (var g in Groups)
+        {
+            if (g.Messages.Any(m => m.IsMedia && string.Equals(m.MediaId, mediaId, StringComparison.OrdinalIgnoreCase))) return true;
+        }
+        return false;
+    }
 }
 
 public static class AccountFactory

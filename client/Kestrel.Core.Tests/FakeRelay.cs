@@ -28,6 +28,14 @@ public sealed class FakeRelay : IDisposable
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public string BaseUrl => $"http://127.0.0.1:{Port}";
 
+    public void SetLastSeen(string mailboxId, long unixSeconds)
+    {
+        lock (_lock)
+        {
+            if (_mailboxes.TryGetValue(mailboxId, out var box)) box.LastSeen = unixSeconds;
+        }
+    }
+
     public FakeRelay()
     {
         _listener = new TcpListener(IPAddress.Loopback, 0);

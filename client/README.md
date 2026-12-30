@@ -100,7 +100,15 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
    Kestrel sends your friend's invite to you in a sealed contact request.
    Your app checks the invite signature and adds your friend to your contacts
    automatically. You do not need to add your friend's code too.
-6. Write a message and click **Send**.
+6. Click your avatar and name at the top left to open **Profile**.
+   Click **Choose image**, pick a photo, then click **Save**.
+   Kestrel sends the picture to your contacts. They see it in the contact list.
+7. To make a group, click **New group** at the top of the contact list.
+   Write a group name, choose contacts, and click **Create group**.
+   Each chosen contact gets a sealed invite. The group then shows under
+   **GROUPS** in your side bar. In their side bar, the invite shows under
+   **GROUP INVITES**. They can click **Accept** or **Decline**.
+8. Open a contact or a group, write a message and click **Send**.
 
 The app starts Tor by itself, hidden, with the bundled `tor.exe`. You
 do not install Tor or change a proxy setting. The top bar shows a small
@@ -123,6 +131,57 @@ The app needs an internet connection.
   once and upgrades them to version 2.
 - Contacts: an invite code holds the user ID, mailbox ID and the public
   prekeys, signed by the identity key. It never holds the read key.
+- Profile picture (avatar): click your avatar and name at the top left to
+  open **Profile**. Pick an image up to 10 MB. Kestrel crops it to a square,
+  makes a 256 x 256 JPEG up to 128 KB and seals it in your media folder.
+  Kestrel sends it to each contact as a sealed profile update. A new contact
+  gets it after your contact request. When you change or remove the picture,
+  Kestrel sends a new update. The contact list and the top bar show the
+  picture, or the first letter of the name when there is no picture.
+- Contact list: each contact shows a small avatar or initial, the name and a
+  status line. Kestrel asks the server status endpoint about each contact.
+  When the contact is online, the line shows a green light and **Online**.
+  When the contact is offline, the line shows **Last seen** with the time of
+  the last heartbeat (for example `Last seen 5 min ago`). If the mailbox has
+  no heartbeat yet, or the status cannot be read when Tor or the server is
+  off, it shows `Last seen: unknown` and the green light is off. Online time
+  comes from the server: a heartbeat counts as online for 120 seconds.
+  Contacts are checked in parallel with an 8-second timeout each, every
+  15 seconds while connected. On disconnect, the green light is cleared.
+- Groups: click **New group** at the top of the contact list. Write a
+  group name and choose one or more contacts. A group holds up to 50
+  members with you. Kestrel sends each chosen contact a sealed group
+  invite. If your contact request is still pending, the request goes first.
+  If Tor or the server is not ready, Kestrel tries the invite again later.
+  When a contact gets the invite, it shows under **GROUP INVITES** in the
+  side bar with the group name, the creator, the members, and **Accept**
+  and **Decline** buttons. The group is added only after **Accept**.
+  Messages that arrive before you accept are not kept.
+  After **Accept**, the group shows under **GROUPS** with its name and
+  member count. Click a group to open it. The group view shows the group
+  name, the member list (`Members (N): ...`, with `(you)` for you) and a
+  **Leave group** button. The member list is the group roster: it also
+  includes people who were invited and have not accepted yet. Each group message (text, image or video) is
+  sealed separately for every other member through the normal one-to-one
+  chat session, so the server sees only the same kind of sealed packets as
+  for direct messages. Incoming group messages show the sender's name above
+  the message. Point at a group in the side bar to see its member names.
+  A group member who is not in your contact list is kept as a hidden entry
+  for group traffic; if that person is added as a contact later, the same
+  chat session is kept. If a member cannot be reached, the message still
+  goes to the others and the status bar shows how many members got it. If
+  two people start a chat session at the same time, Kestrel keeps both
+  sessions so later messages still arrive.
+- Group invites, decline and leave: an invite does not add you to a group.
+  **Decline** removes the invite and does not join the group. **Leave
+  group** removes the group and its messages from your user folder and
+  deletes its unused sealed media files. When you decline or leave,
+  Kestrel sends a sealed notice to the other members. Their copy of the
+  group removes you from the member list. If the invite creator leaves
+  before you accept, your pending invite is removed. A declined or left
+  group is kept on your blocked list: new invites for the same group are
+  ignored. If the server is not ready, Kestrel tries the notices again
+  later.
 - Contact request: when you add a contact, Kestrel sends your invite to
   that contact in one sealed packet. The packet is encrypted to the contact
   and needs no chat session. If Tor or the server is not ready, Kestrel
@@ -138,7 +197,7 @@ The app needs an internet connection.
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
 - Padding: messages are padded to 256-byte buckets.
-- Images and videos: click **Image or video**, pick a file (up to 50 MB),
+- Images and videos: click the round **+** button, pick a file (up to 50 MB),
   and Kestrel sends it as ordered encrypted chunks. The receiver joins
   the chunks and saves one sealed file `<base>\<username>\media\<id>.kmedia`.
   The file key comes from the account read key and the media ID through
@@ -164,7 +223,8 @@ The app needs an internet connection.
   The theme has dark panels, rounded cards and buttons, dark input fields
   and thin dark scroll bars.
 - Heartbeat: about every 60 seconds, with ±15% jitter, while the app
-  is unlocked and a relay is set.
+  is unlocked and a relay is set. The contact list polls the status endpoint
+  every 15 seconds while the app is unlocked and connected.
 
 ## Tests in Kestrel.Core.Tests
 
@@ -184,7 +244,30 @@ The app needs an internet connection.
   the sender automatically, and both can then write. Bad invites are
   dropped. A pending request goes out before text or media and is sent
   later when the mailbox is ready.
-- Heartbeat: jitter range, online status after heartbeat.
+- Groups: group creation checks the name, member count and duplicate
+  contacts. A three-person group sends invites, text from the creator and a
+  reply from another member to all members (including a member who is not a
+  contact), with sender names and no plaintext on the relay. Group images
+  arrive with the same bytes. A hidden group member becomes a normal contact
+  on a contact request. An invite to a missing mailbox retries after a
+  backoff. A pending invite goes before a group message. A non-member cannot
+  post to a group or change it. Two members who write to each other before
+  either has read the other's first message can still write both ways after
+  that, in a group and in a direct chat. An invite waits for accept. A
+  message before accept is dropped. Decline removes the invite, blocks the
+  group and updates the other members. Leave removes the group, blocks it
+  and updates the other members. A new invite for a blocked group is
+  ignored. If the creator leaves, a pending invite is removed. A stale
+  invite update cannot add a member who already left. Leave notices retry
+  after a backoff and the blocked list stays after the vault is sealed and
+  opened again. Group media files become unused after a leave.
+- Profile avatar: image headers and size limits are checked. A profile
+  picture is sent after the contact request, the receiver gets the same
+  bytes with no chat message, changes and removal update the contact, and
+  old sealed avatar files are removed. An invalid own avatar is cleared.
+- Heartbeat and presence: jitter range, online status after heartbeat,
+  last seen time after an old heartbeat, and unknown status for a missing
+  mailbox.
 - Tor log: reads the bootstrap percent from Tor log lines.
 - Media: the encrypted media file is sealed in the user media folder;
   images and videos are sent in chunks below the relay packet limit,
@@ -219,6 +302,14 @@ Run `dotnet test` to check them on your computer.
   warning in the app.
 - A media file is limited to 50 MB. A transfer that is cut in the middle
   by closing the app does not continue after restart.
+- Groups have no add-member or remove-member button yet. You choose the
+  contacts when you make a group. Other people can decline an invite or
+  leave the group. A group holds up to 50 members. There is no unblock
+  button for a declined or left group.
+- A group message or image skips a member whose server mailbox is not ready
+  yet. A message that arrives before you accept the invite is not kept. The
+  status bar shows how many members got it. Group invites and leave notices
+  are tried again later.
 - Animated GIF and WebP images show their first frame in the viewer.
 - LibVLCSharp and LibVLC are licensed under LGPL-2.1-or-later. The MSI
   includes the libvlc x64 files in the `libvlc\win-x64` folder.

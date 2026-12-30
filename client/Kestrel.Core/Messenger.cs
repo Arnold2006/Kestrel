@@ -4,19 +4,32 @@ using Kestrel.Core.Storage;
 
 namespace Kestrel.Core;
 
-/// <summary>Result of one receive call: new messages and contacts added by contact requests.</summary>
+/// <summary>Result of one receive call: new messages, contacts, group invites and group changes.</summary>
 public sealed class ReceiveResult
 {
     public List<(Contact Contact, ChatMessage Message)> Messages { get; } = new();
     public List<Contact> AddedContacts { get; } = new();
+    public List<GroupInvite> AddedGroupInvites { get; } = new();
+    public List<GroupInvite> ChangedGroupInvites { get; } = new();
+    public List<string> RemovedInviteGroupIds { get; } = new();
+    public List<Group> ChangedGroups { get; } = new();
+    public List<(Group Group, ChatMessage Message)> GroupMessages { get; } = new();
 }
+
+/// <summary>Result of one group text send: how many members got it.</summary>
+public sealed record GroupSendResult(ChatMessage Message, int Sent, int Total);
+
+/// <summary>Online state and last heartbeat time of one contact.</summary>
+public sealed record ContactPresence(bool Online, long? LastSeen);
 
 /// <summary>One prepared outgoing image or video transfer. Send its chunks with
 /// <see cref="Messenger.SendNextMediaChunkAsync"/>. The caller can do other work
 /// (for example send a text message) between chunks.</summary>
 public sealed class OutgoingMedia
 {
-    internal Contact Contact = null!;
+    internal Contact? Contact;
+    internal Group? Group;
+    internal List<Contact>? GroupRecipients;
     internal string Kind = "";
     internal string FileName = "";
     internal string Mime = "";
@@ -26,6 +39,9 @@ public sealed class OutgoingMedia
     public string MediaId { get; internal set; } = "";
     public int TotalChunks { get; internal set; }
     public int SentChunks { get; internal set; }
+    /// <summary>For a group transfer: how many members got every chunk so far.</summary>
+    public int SentMembers { get; internal set; }
+    public int TotalMembers { get; internal set; }
 }
 
 /// <summary>
@@ -37,6 +53,7 @@ public sealed class OutgoingMedia
 public sealed class Messenger
 {
     private const string ContactRequestType = "contact_request";
+    private const int MaxExtraRatchets = 4;
     private readonly StoreData _store;
     private readonly RelayClient _relay;
     private readonly Action _save;
@@ -44,11 +61,27 @@ public sealed class Messenger
     private readonly Dictionary<string, PendingMedia> _pendingMedia = new();
     private readonly Dictionary<string, int> _requestFailures = new();
     private readonly Dictionary<string, DateTimeOffset> _requestRetryAfter = new();
+    private readonly Dictionary<string, int> _profileFailures = new();
+    private readonly Dictionary<string, DateTimeOffset> _profileRetryAfter = new();
+    private readonly Dictionary<string, int> _groupFailures = new();
+    private readonly Dictionary<string, DateTimeOffset> _groupRetryAfter = new();
     private readonly Func<DateTimeOffset> _now;
+
+    private sealed class ReceiveState
+    {
+        public List<(Contact Contact, ChatMessage Message)> NewPackets { get; } = new();
+        public List<Contact> AddedContacts { get; } = new();
+        public List<(Group Group, ChatMessage Message)> NewGroupMessages { get; } = new();
+        public List<GroupInvite> AddedGroupInvites { get; } = new();
+        public List<GroupInvite> ChangedGroupInvites { get; } = new();
+        public List<string> RemovedInviteGroupIds { get; } = new();
+        public List<Group> ChangedGroups { get; } = new();
+    }
 
     private sealed class PendingMedia
     {
         public Contact Contact = null!;
+        public Group? Group;
         public string Kind = "";
         public string FileName = "";
         public string Mime = "";
@@ -103,6 +136,26 @@ public sealed class Messenger
     public OutgoingMedia PrepareMedia(Contact contact, byte[] data, string kind, string fileName, string mime,
         string caption = "")
     {
+        if (contact is null) throw new ArgumentNullException(nameof(contact));
+        return PrepareMediaCore(contact, null, data, kind, fileName, mime, caption);
+    }
+
+    /// <summary>
+    /// Validate one image or video for a group and save it encrypted in the
+    /// sender's media folder. Call it before the first chunk. It does no
+    /// network work. Each member gets sealed copies of the chunks.
+    /// </summary>
+    public OutgoingMedia PrepareGroupMedia(Group group, byte[] data, string kind, string fileName, string mime,
+        string caption = "")
+    {
+        if (group is null) throw new ArgumentNullException(nameof(group));
+        if (!_store.Groups.Contains(group)) throw new ArgumentException("The group is not in your list.");
+        return PrepareMediaCore(null, group, data, kind, fileName, mime, caption);
+    }
+
+    private OutgoingMedia PrepareMediaCore(Contact? contact, Group? group, byte[] data, string kind, string fileName,
+        string mime, string caption)
+    {
         if (data is null || data.Length == 0) throw new ArgumentException("The file is empty.");
         if (data.Length > MediaLimits.MaxMediaBytes) throw new ArgumentException("The file is too large. Use a file up to 50 MB.");
         if (!MediaTypes.IsAllowed(kind, mime)) throw new ArgumentException("This file type is not supported.");
@@ -114,9 +167,10 @@ public sealed class Messenger
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var mediaId = Bytes.BytesToHex(Bytes.Random(16));
         _media.Save(mediaId, data);
-        return new OutgoingMedia
+        var transfer = new OutgoingMedia
         {
             Contact = contact,
+            Group = group,
             Kind = kind,
             FileName = name,
             Mime = mime,
@@ -126,6 +180,13 @@ public sealed class Messenger
             MediaId = mediaId,
             TotalChunks = (int)((data.LongLength + MediaLimits.ChunkBytes - 1) / MediaLimits.ChunkBytes),
         };
+        if (group is not null)
+        {
+            var others = group.Members.Count(m => !IsSelf(m));
+            transfer.TotalMembers = others;
+            transfer.SentMembers = others;
+        }
+        return transfer;
     }
 
     /// <summary>
@@ -137,8 +198,10 @@ public sealed class Messenger
     public async Task<ChatMessage?> SendNextMediaChunkAsync(OutgoingMedia transfer, CancellationToken ct = default)
     {
         if (transfer is null) throw new ArgumentNullException(nameof(transfer));
+        if (transfer.Group is not null) throw new InvalidOperationException("Use the group send method for a group transfer.");
+        var contact = transfer.Contact ?? throw new InvalidOperationException("This is not a direct transfer.");
         if (transfer.SentChunks >= transfer.TotalChunks) return null;
-        await EnsureContactRequestAsync(transfer.Contact, ct).ConfigureAwait(false);
+        await EnsureContactRequestAsync(contact, ct).ConfigureAwait(false);
         var index = transfer.SentChunks;
         var offset = index * MediaLimits.ChunkBytes;
         var len = Math.Min(MediaLimits.ChunkBytes, transfer.Data.Length - offset);
@@ -158,7 +221,7 @@ public sealed class Messenger
             Caption = transfer.Caption,
             Data = chunk,
         };
-        await EncryptAndDepositAsync(transfer.Contact, Protocol.EncodeEnvelope(envelope), ct).ConfigureAwait(false);
+        await EncryptAndDepositAsync(contact, Protocol.EncodeEnvelope(envelope), ct).ConfigureAwait(false);
         transfer.SentChunks++;
         // Save the ratchet state after each chunk so a crash cannot reuse keys.
         _save();
@@ -175,7 +238,119 @@ public sealed class Messenger
             Text = transfer.Caption,
             Timestamp = transfer.Timestamp,
         };
-        transfer.Contact.Messages.Add(message);
+        contact.Messages.Add(message);
+        _save();
+        return message;
+    }
+
+    /// <summary>
+    /// Encrypt and deposit the next chunk of a prepared group transfer to every
+    /// member. Returns the new group message on the last chunk, otherwise null.
+    /// A member that cannot get a chunk is skipped; SentMembers shows how many
+    /// members got every chunk so far.
+    /// </summary>
+    public async Task<ChatMessage?> SendNextGroupMediaChunkAsync(OutgoingMedia transfer, CancellationToken ct = default)
+    {
+        if (transfer is null) throw new ArgumentNullException(nameof(transfer));
+        var group = transfer.Group ?? throw new InvalidOperationException("This is not a group transfer.");
+        if (transfer.SentChunks >= transfer.TotalChunks) return null;
+
+        if (transfer.SentChunks == 0)
+        {
+            var recipients = new List<Contact>();
+            var total = 0;
+            var ready = 0;
+            foreach (var member in group.Members.ToList())
+            {
+                if (IsSelf(member)) continue;
+                total++;
+                try
+                {
+                    if (IsPendingInvite(group, member.UserId))
+                        await SendGroupInviteAsync(group, member, ct).ConfigureAwait(false);
+                    recipients.Add(GetOrCreateGroupPeer(member));
+                    ready++;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    _save();
+                    throw;
+                }
+                catch
+                {
+                    // This member cannot get the group now. The others still can.
+                }
+            }
+            transfer.TotalMembers = total;
+            transfer.SentMembers = ready;
+            transfer.GroupRecipients = recipients;
+            if (recipients.Count == 0)
+                throw new InvalidOperationException("The group media was not sent.");
+        }
+
+        var targets = transfer.GroupRecipients ?? new List<Contact>();
+        if (targets.Count == 0) throw new InvalidOperationException("The group media was not sent.");
+        var index = transfer.SentChunks;
+        var offset = index * MediaLimits.ChunkBytes;
+        var len = Math.Min(MediaLimits.ChunkBytes, transfer.Data.Length - offset);
+        var chunk = new byte[len];
+        Buffer.BlockCopy(transfer.Data, offset, chunk, 0, len);
+        var envelope = new ChatEnvelope
+        {
+            Type = "group_media_chunk",
+            GroupId = group.Id,
+            Timestamp = transfer.Timestamp,
+            TransferId = transfer.MediaId,
+            Index = index,
+            Total = transfer.TotalChunks,
+            Kind = transfer.Kind,
+            FileName = transfer.FileName,
+            Mime = transfer.Mime,
+            Size = transfer.Data.LongLength,
+            Caption = transfer.Caption,
+            Data = chunk,
+        };
+        var encoded = Protocol.EncodeEnvelope(envelope);
+        var ok = 0;
+        Exception? lastError = null;
+        foreach (var target in targets)
+        {
+            try
+            {
+                await EncryptAndDepositAsync(target, encoded, ct).ConfigureAwait(false);
+                ok++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                _save();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+        transfer.SentMembers = Math.Min(transfer.SentMembers, ok);
+        if (ok == 0)
+            throw lastError ?? new InvalidOperationException("The group media was not sent.");
+        transfer.SentChunks++;
+        _save();
+        if (transfer.SentChunks < transfer.TotalChunks) return null;
+
+        var message = new ChatMessage
+        {
+            FromMe = true,
+            FromUserId = Account.UserId.ToLowerInvariant(),
+            SenderName = Account.Name,
+            Kind = transfer.Kind,
+            MediaId = transfer.MediaId,
+            FileName = transfer.FileName,
+            Mime = transfer.Mime,
+            Size = transfer.Data.LongLength,
+            Text = transfer.Caption,
+            Timestamp = transfer.Timestamp,
+        };
+        group.Messages.Add(message);
         _save();
         return message;
     }
@@ -196,6 +371,212 @@ public sealed class Messenger
         }
     }
 
+    /// <summary>Make a new local group with contacts from your list. Invites go out with
+    /// <see cref="SendPendingGroupInvitesAsync"/>.</summary>
+    public Group CreateGroup(string name, IReadOnlyList<Contact> members)
+    {
+        var group = Group.Create(_store, name, members, _now().ToUnixTimeSeconds());
+        _save();
+        return group;
+    }
+
+    /// <summary>
+    /// Send one group text to every other member. Each member gets a sealed
+    /// copy through the one-to-one session. A pending group invite goes first.
+    /// The message is saved in your own group history when at least one member
+    /// got it. Returns how many members got the message.
+    /// </summary>
+    public async Task<GroupSendResult> SendGroupTextAsync(Group group, string text, CancellationToken ct = default)
+    {
+        if (group is null) throw new ArgumentNullException(nameof(group));
+        if (!_store.Groups.Contains(group)) throw new InvalidOperationException("The group is not in your list.");
+        text = text ?? "";
+        if (text.Length == 0) throw new ArgumentException("Write a message.");
+        if (text.Length > 8000) throw new ArgumentException("The message is too long.");
+
+        var now = _now().ToUnixTimeSeconds();
+        var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+        {
+            Type = "group_text",
+            GroupId = group.Id,
+            Body = text,
+            Timestamp = now,
+        });
+        var sent = 0;
+        var total = 0;
+        Exception? lastError = null;
+        foreach (var member in group.Members.ToList())
+        {
+            if (IsSelf(member)) continue;
+            total++;
+            try
+            {
+                if (IsPendingInvite(group, member.UserId))
+                    await SendGroupInviteAsync(group, member, ct).ConfigureAwait(false);
+                var contact = GetOrCreateGroupPeer(member);
+                await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+                sent++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                _save();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+        if (total == 0) throw new InvalidOperationException("The group has no other members.");
+        if (sent == 0) throw lastError ?? new InvalidOperationException("The group message was not sent.");
+        var message = new ChatMessage
+        {
+            FromMe = true,
+            FromUserId = Account.UserId.ToLowerInvariant(),
+            SenderName = Account.Name,
+            Text = text,
+            Timestamp = now,
+        };
+        group.Messages.Add(message);
+        _save();
+        return new GroupSendResult(message, sent, total);
+    }
+
+    /// <summary>
+    /// Send the group invite to one member as a sealed packet. A pending contact
+    /// request goes first. Returns true when a packet was sent. Call it under the
+    /// send lock.
+    /// </summary>
+    public async Task<bool> SendGroupInviteAsync(Group group, Invite member, CancellationToken ct = default)
+    {
+        if (group is null) throw new ArgumentNullException(nameof(group));
+        if (member is null) throw new ArgumentNullException(nameof(member));
+        if (!_store.Groups.Contains(group)) throw new InvalidOperationException("The group is not in your list.");
+        var userId = member.UserId.ToLowerInvariant();
+        if (!IsPendingInvite(group, userId)) return false;
+        var contact = _store.Contacts.FirstOrDefault(c => string.Equals(c.UserId, userId, StringComparison.OrdinalIgnoreCase));
+        if (contact is null) throw new InvalidOperationException("The contact is not in your list.");
+        await EnsureContactRequestAsync(contact, ct).ConfigureAwait(false);
+        var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+        {
+            Type = "group_invite",
+            Timestamp = _now().ToUnixTimeSeconds(),
+            GroupId = group.Id,
+            GroupName = group.Name,
+            GroupMembers = group.Members.ToList(),
+        });
+        await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+        group.PendingInvites.RemoveAll(x => string.Equals(x, userId, StringComparison.OrdinalIgnoreCase));
+        _save();
+        return true;
+    }
+
+    /// <summary>Send pending group invites. Returns how many were sent.</summary>
+    public async Task<int> SendPendingGroupInvitesAsync(CancellationToken ct = default)
+    {
+        var sent = 0;
+        var now = _now();
+        foreach (var group in _store.Groups.ToList())
+        {
+            foreach (var userId in group.PendingInvites.ToList())
+            {
+                var member = group.Members.FirstOrDefault(m =>
+                    string.Equals(m.UserId, userId, StringComparison.OrdinalIgnoreCase));
+                if (member is null)
+                {
+                    group.PendingInvites.RemoveAll(x => string.Equals(x, userId, StringComparison.OrdinalIgnoreCase));
+                    _save();
+                    continue;
+                }
+                var key = group.Id + ":" + userId.ToLowerInvariant();
+                if (_groupRetryAfter.TryGetValue(key, out var retryAt) && now < retryAt) continue;
+                try
+                {
+                    if (await SendGroupInviteAsync(group, member, ct).ConfigureAwait(false)) sent++;
+                    _groupFailures.Remove(key);
+                    _groupRetryAfter.Remove(key);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return sent;
+                }
+                catch (Exception)
+                {
+                    // The network is not ready. Wait longer between tries up to five minutes.
+                    var failures = _groupFailures.TryGetValue(key, out var n) ? n + 1 : 1;
+                    _groupFailures[key] = failures;
+                    var seconds = Math.Min(300, 4 * Math.Pow(2, Math.Min(failures - 1, 7)));
+                    _groupRetryAfter[key] = now + TimeSpan.FromSeconds(seconds);
+                }
+            }
+        }
+        return sent;
+    }
+
+    /// <summary>
+    /// Send leave notices for groups you declined or left to the other members.
+    /// Returns how many members got a notice.
+    /// </summary>
+    public async Task<int> SendPendingGroupLeavesAsync(CancellationToken ct = default)
+    {
+        var sent = 0;
+        var now = _now();
+        foreach (var notice in _store.PendingGroupLeaves.ToList())
+        {
+            if (notice.Members.Count == 0)
+            {
+                _store.PendingGroupLeaves.Remove(notice);
+                _save();
+                continue;
+            }
+            foreach (var member in notice.Members.ToList())
+            {
+                if (IsSelf(member))
+                {
+                    notice.Members.Remove(member);
+                    _save();
+                    continue;
+                }
+                var key = "leave:" + notice.GroupId + ":" + member.UserId.ToLowerInvariant();
+                if (_groupRetryAfter.TryGetValue(key, out var retryAt) && now < retryAt) continue;
+                try
+                {
+                    var contact = GetOrCreateGroupPeer(member);
+                    var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+                    {
+                        Type = "group_leave",
+                        GroupId = notice.GroupId,
+                        Timestamp = now.ToUnixTimeSeconds(),
+                    });
+                    await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+                    notice.Members.RemoveAll(m => string.Equals(m.UserId, member.UserId, StringComparison.OrdinalIgnoreCase));
+                    _save();
+                    sent++;
+                    _groupFailures.Remove(key);
+                    _groupRetryAfter.Remove(key);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return sent;
+                }
+                catch (Exception)
+                {
+                    // The network is not ready. Wait longer between tries up to five minutes.
+                    var failures = _groupFailures.TryGetValue(key, out var n) ? n + 1 : 1;
+                    _groupFailures[key] = failures;
+                    var seconds = Math.Min(300, 4 * Math.Pow(2, Math.Min(failures - 1, 7)));
+                    _groupRetryAfter[key] = now + TimeSpan.FromSeconds(seconds);
+                }
+            }
+            if (notice.Members.Count == 0)
+            {
+                _store.PendingGroupLeaves.Remove(notice);
+                _save();
+            }
+        }
+        return sent;
+    }
+
     /// <summary>
     /// Send your invite to a new contact in one sealed contact request packet.
     /// The contact is added automatically when the packet arrives. The request
@@ -205,6 +586,7 @@ public sealed class Messenger
     public async Task<bool> SendContactRequestAsync(Contact contact, CancellationToken ct = default)
     {
         if (contact is null) throw new ArgumentNullException(nameof(contact));
+        if (contact.GroupOnly) return false;
         if (!contact.ContactRequestPending) return false;
         // The contact already started a chat with us, so they have our invite.
         if (contact.Ratchet is not null)
@@ -237,7 +619,7 @@ public sealed class Messenger
         var now = _now();
         foreach (var contact in _store.Contacts.ToList())
         {
-            if (!contact.ContactRequestPending) continue;
+            if (contact.GroupOnly || !contact.ContactRequestPending) continue;
             if (_requestRetryAfter.TryGetValue(contact.Id, out var retryAt) && now < retryAt) continue;
             try
             {
@@ -261,10 +643,110 @@ public sealed class Messenger
         return sent;
     }
 
+    /// <summary>
+    /// Send your profile picture to one contact as a sealed profile update.
+    /// Your contact request goes first if it is still pending. Returns true
+    /// when a packet was sent. Call it under the send lock.
+    /// </summary>
+    public async Task<bool> SendProfileAsync(Contact contact, CancellationToken ct = default)
+    {
+        if (contact is null) throw new ArgumentNullException(nameof(contact));
+        if (contact.GroupOnly) return false;
+        if (!contact.ProfilePending) return false;
+        if (_media is null) throw new InvalidOperationException("Media storage is not ready.");
+
+        var avatarId = Account.AvatarId ?? "";
+        byte[]? avatar = null;
+        if (avatarId.Length > 0)
+        {
+            if (!MediaStore.IsValidMediaId(avatarId)) avatarId = "";
+            else
+            {
+                try { avatar = _media.Read(avatarId); }
+                catch (MediaStoreException) { avatar = null; }
+                catch (IOException) { avatar = null; }
+            }
+            if (avatar is null || avatar.Length == 0 || avatar.Length > AvatarLimits.MaxBytes ||
+                !AvatarLimits.IsValidImage(avatar))
+            {
+                avatar = null;
+                avatarId = "";
+                Account.AvatarId = "";
+            }
+        }
+
+        await EnsureContactRequestAsync(contact, ct).ConfigureAwait(false);
+        var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+        {
+            Type = "profile",
+            Timestamp = _now().ToUnixTimeSeconds(),
+            AvatarId = avatarId,
+            Avatar = avatar,
+        });
+        await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+        contact.ProfilePending = false;
+        _save();
+        return true;
+    }
+
+    /// <summary>Send pending profile updates. Returns how many were sent.</summary>
+    public async Task<int> SendPendingProfilesAsync(CancellationToken ct = default)
+    {
+        var sent = 0;
+        var now = _now();
+        foreach (var contact in _store.Contacts.ToList())
+        {
+            if (contact.GroupOnly || !contact.ProfilePending) continue;
+            if (_profileRetryAfter.TryGetValue(contact.Id, out var retryAt) && now < retryAt) continue;
+            try
+            {
+                if (await SendProfileAsync(contact, ct).ConfigureAwait(false)) sent++;
+                _profileFailures.Remove(contact.Id);
+                _profileRetryAfter.Remove(contact.Id);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // The network is not ready. Wait longer between tries up to five minutes.
+                var failures = _profileFailures.TryGetValue(contact.Id, out var n) ? n + 1 : 1;
+                _profileFailures[contact.Id] = failures;
+                var seconds = Math.Min(300, 4 * Math.Pow(2, Math.Min(failures - 1, 7)));
+                _profileRetryAfter[contact.Id] = now + TimeSpan.FromSeconds(seconds);
+            }
+        }
+        return sent;
+    }
+
     private async Task EnsureContactRequestAsync(Contact contact, CancellationToken ct)
     {
         if (contact.ContactRequestPending)
             await SendContactRequestAsync(contact, ct).ConfigureAwait(false);
+    }
+
+    private bool IsSelf(Invite member) =>
+        string.Equals(member.UserId, Account.UserId, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPendingInvite(Group group, string userId) =>
+        group.PendingInvites.Any(x => string.Equals(x, userId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Find the contact record for a group member, or make a hidden one from the member invite.</summary>
+    private Contact GetOrCreateGroupPeer(Invite member)
+    {
+        var userId = member.UserId.ToLowerInvariant();
+        var contact = _store.Contacts.FirstOrDefault(c =>
+            string.Equals(c.UserId, userId, StringComparison.OrdinalIgnoreCase));
+        if (contact is not null) return contact;
+        var peer = Contact.FromInvite(member, member.Name);
+        peer.UserId = userId;
+        peer.GroupOnly = true;
+        peer.ProfilePending = false;
+        peer.ContactRequestPending = false;
+        _store.Contacts.Add(peer);
+        _save();
+        return peer;
     }
 
     /// <summary>Start a new session with a PreKey packet. Returns the packet and the new ratchet state.</summary>
@@ -307,8 +789,7 @@ public sealed class Messenger
         var packets = await _relay.FetchAsync(Account.MailboxId, Account.ReadKey, ct).ConfigureAwait(false);
         if (packets.Count == 0) return result;
 
-        var newPackets = new List<(Contact, ChatMessage)>();
-        var addedContacts = new List<Contact>();
+        var state = new ReceiveState();
         bool modified = false;
         foreach (var raw in packets)
         {
@@ -316,9 +797,9 @@ public sealed class Messenger
             {
                 var parsed = Protocol.Parse(raw);
                 if (parsed.Type == Protocol.TypePreKey)
-                    HandlePreKey(parsed, newPackets, addedContacts, ref modified);
+                    HandlePreKey(parsed, state, ref modified);
                 else
-                    HandleMessage(parsed, newPackets, ref modified);
+                    HandleMessage(parsed, state, ref modified);
             }
             catch (KestrelCryptoException)
             {
@@ -332,20 +813,28 @@ public sealed class Messenger
 
         if (modified)
         {
-            foreach (var (contact, msg) in newPackets)
+            foreach (var (contact, msg) in state.NewPackets)
             {
                 contact.Messages.Add(msg);
                 result.Messages.Add((contact, msg));
             }
-            result.AddedContacts.AddRange(addedContacts);
+            result.AddedContacts.AddRange(state.AddedContacts);
+            result.AddedGroupInvites.AddRange(state.AddedGroupInvites);
+            result.ChangedGroupInvites.AddRange(state.ChangedGroupInvites);
+            result.RemovedInviteGroupIds.AddRange(state.RemovedInviteGroupIds);
+            result.ChangedGroups.AddRange(state.ChangedGroups);
+            foreach (var (group, msg) in state.NewGroupMessages)
+            {
+                group.Messages.Add(msg);
+                result.GroupMessages.Add((group, msg));
+            }
             // Save even when only part of a media transfer arrived: the ratchet state changed.
             _save();
         }
         return result;
     }
 
-    private void HandlePreKey(ParsedPacket parsed, List<(Contact, ChatMessage)> output,
-        List<Contact> addedContacts, ref bool modified)
+    private void HandlePreKey(ParsedPacket parsed, ReceiveState state, ref bool modified)
     {
         var senderHex = Bytes.BytesToHex(parsed.IdentityPublic!);
         var contact = _store.Contacts.FirstOrDefault(c => c.UserId == senderHex);
@@ -362,11 +851,11 @@ public sealed class Messenger
             parsed.SignedPreKeyId,
             parsed.OneTimePreKeyId);
 
-        var state = DoubleRatchet.InitResponder(
+        var responder = DoubleRatchet.InitResponder(
             x3dh,
             Bytes.HexToBytes(Account.SignedPreKeySecret),
             Bytes.HexToBytes(Account.SignedPreKeyPublic));
-        var (next, plain) = DoubleRatchet.Decrypt(state, parsed.RatchetPacket);
+        var (next, plain) = DoubleRatchet.Decrypt(responder, parsed.RatchetPacket);
         var envelope = Protocol.DecodeEnvelope(plain);
 
         if (envelope.Type == ContactRequestType)
@@ -377,44 +866,103 @@ public sealed class Messenger
             {
                 var added = ContactFromRequest(envelope, senderHex);
                 if (added is null) return;
+                added.ProfilePending = true;
                 _store.Contacts.Add(added);
-                addedContacts.Add(added);
+                state.AddedContacts.Add(added);
+                modified = true;
+            }
+            else if (contact.GroupOnly)
+            {
+                // This group member is now a direct contact. Keep the session
+                // and show the contact in the list.
+                var fresh = ContactFromRequest(envelope, senderHex);
+                if (fresh is null) return;
+                ApplyInviteToContact(contact, fresh);
+                state.AddedContacts.Add(contact);
                 modified = true;
             }
             return;
         }
 
         if (contact is null) return; // Unknown sender. Drop it.
-        contact.Ratchet = next;
+        // A live send session must stay. When both sides start a session at
+        // the same time, keep the new responder session beside the old one and
+        // try both when a message arrives.
+        if (contact.Ratchet is null)
+        {
+            contact.Ratchet = next;
+        }
+        else
+        {
+            if (contact.ExtraRatchets.Count >= MaxExtraRatchets) contact.ExtraRatchets.RemoveAt(0);
+            contact.ExtraRatchets.Add(next);
+        }
         modified = true;
-        HandleEnvelope(contact, envelope, output);
+        HandleEnvelope(contact, envelope, state);
     }
 
-    private void HandleMessage(ParsedPacket parsed, List<(Contact, ChatMessage)> output, ref bool modified)
+    private static void ApplyInviteToContact(Contact target, Contact source)
+    {
+        target.Name = source.Name;
+        target.UserId = source.UserId;
+        target.MailboxId = source.MailboxId;
+        target.SignedPreKey = source.SignedPreKey;
+        target.SignedPreKeySig = source.SignedPreKeySig;
+        target.SignedPreKeyId = source.SignedPreKeyId;
+        target.OneTimePreKey = source.OneTimePreKey;
+        target.OneTimePreKeyId = source.OneTimePreKeyId;
+        target.GroupOnly = false;
+        target.ProfilePending = true;
+        target.ContactRequestPending = false;
+    }
+
+    private void HandleMessage(ParsedPacket parsed, ReceiveState state, ref bool modified)
     {
         Contact? matched = null;
         RatchetState? nextState = null;
         byte[]? plain = null;
+        var matchedExtra = -1;
         foreach (var contact in _store.Contacts)
         {
-            if (contact.Ratchet is null) continue;
-            try
+            if (contact.Ratchet is not null)
             {
-                var (next, pt) = DoubleRatchet.Decrypt(contact.Ratchet, parsed.RatchetPacket);
-                matched = contact;
-                nextState = next;
-                plain = pt;
-                break;
+                try
+                {
+                    var (next, pt) = DoubleRatchet.Decrypt(contact.Ratchet, parsed.RatchetPacket);
+                    matched = contact;
+                    matchedExtra = -1;
+                    nextState = next;
+                    plain = pt;
+                    break;
+                }
+                catch (KestrelCryptoException)
+                {
+                    // Try the extra sessions and the next contact.
+                }
             }
-            catch (KestrelCryptoException)
+            for (int i = 0; i < contact.ExtraRatchets.Count; i++)
             {
-                // Try the next contact.
+                try
+                {
+                    var (next, pt) = DoubleRatchet.Decrypt(contact.ExtraRatchets[i], parsed.RatchetPacket);
+                    matched = contact;
+                    matchedExtra = i;
+                    nextState = next;
+                    plain = pt;
+                    break;
+                }
+                catch (KestrelCryptoException)
+                {
+                    // Try the next session.
+                }
             }
+            if (matched is not null) break;
         }
         if (matched is null || nextState is null || plain is null) return;
-        matched.Ratchet = nextState;
+        if (matchedExtra < 0) matched.Ratchet = nextState;
+        else matched.ExtraRatchets[matchedExtra] = nextState;
         modified = true;
-        HandleEnvelope(matched, Protocol.DecodeEnvelope(plain), output);
+        HandleEnvelope(matched, Protocol.DecodeEnvelope(plain), state);
     }
 
     private Contact? ContactFromRequest(ChatEnvelope envelope, string senderHex)
@@ -439,16 +987,41 @@ public sealed class Messenger
         return contact;
     }
 
-    private void HandleEnvelope(Contact contact, ChatEnvelope envelope, List<(Contact, ChatMessage)> output)
+    private void HandleEnvelope(Contact contact, ChatEnvelope envelope, ReceiveState state)
     {
+        if (envelope.Type == "profile")
+        {
+            HandleProfile(contact, envelope);
+            return;
+        }
         if (envelope.Type == "media_chunk")
         {
-            HandleMediaChunk(contact, envelope, output);
+            HandleMediaChunkCore(contact, null, envelope, state.NewPackets, state.NewGroupMessages);
+            return;
+        }
+        if (envelope.Type == "group_invite")
+        {
+            HandleGroupInvite(contact, envelope, state);
+            return;
+        }
+        if (envelope.Type == "group_text")
+        {
+            HandleGroupText(contact, envelope, state.NewGroupMessages);
+            return;
+        }
+        if (envelope.Type == "group_media_chunk")
+        {
+            HandleGroupMediaChunk(contact, envelope, state.NewPackets, state.NewGroupMessages);
+            return;
+        }
+        if (envelope.Type == "group_leave")
+        {
+            HandleGroupLeave(contact, envelope, state);
             return;
         }
         if (envelope.Type is "text" or "" or null)
         {
-            output.Add((contact, new ChatMessage
+            state.NewPackets.Add((contact, new ChatMessage
             {
                 FromMe = false,
                 Text = envelope.Body ?? "",
@@ -460,7 +1033,179 @@ public sealed class Messenger
         // Unknown envelope types are ignored.
     }
 
-    private void HandleMediaChunk(Contact contact, ChatEnvelope env, List<(Contact, ChatMessage)> output)
+    private Group? FindGroup(string? groupId)
+    {
+        if (!MediaStore.IsValidMediaId(groupId)) return null;
+        return _store.Groups.FirstOrDefault(g => string.Equals(g.Id, groupId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static Invite? CleanInvite(Invite raw)
+    {
+        try { raw.Validate(); }
+        catch (FormatException) { return null; }
+        raw.Version = 1;
+        raw.UserId = raw.UserId.ToLowerInvariant();
+        raw.MailboxId = raw.MailboxId.ToLowerInvariant();
+        raw.SignedPreKey = raw.SignedPreKey.ToLowerInvariant();
+        raw.SignedPreKeySig = raw.SignedPreKeySig.ToLowerInvariant();
+        raw.OneTimePreKey = raw.OneTimePreKey.ToLowerInvariant();
+        raw.Name = Group.CleanText(raw.Name, 40);
+        if (raw.Name.Length == 0) raw.Name = "Member";
+        return raw;
+    }
+
+    private void HandleGroupInvite(Contact contact, ChatEnvelope env, ReceiveState state)
+    {
+        var groupId = (env.GroupId ?? "").Trim().ToLowerInvariant();
+        if (!MediaStore.IsValidMediaId(groupId)) return;
+        var name = Group.CleanName(env.GroupName);
+        if (name.Length == 0) return;
+        var rawMembers = env.GroupMembers;
+        if (rawMembers is null || rawMembers.Count < 2 || rawMembers.Count > Group.MaxMembers) return;
+
+        var members = new List<Invite>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in rawMembers)
+        {
+            if (raw is null) return;
+            var member = CleanInvite(raw);
+            if (member is null) return;
+            if (!seen.Add(member.UserId)) return;
+            members.Add(member);
+        }
+        var senderId = contact.UserId.ToLowerInvariant();
+        if (!seen.Contains(senderId)) return;
+        var selfId = Account.UserId.ToLowerInvariant();
+        if (!seen.Contains(selfId)) return;
+        var selfMember = members.First(m => string.Equals(m.UserId, selfId, StringComparison.OrdinalIgnoreCase));
+        if (!string.Equals(selfMember.MailboxId, Account.MailboxId, StringComparison.OrdinalIgnoreCase)) return;
+        // A declined or left group stays out. New invites for it are ignored.
+        if (_store.BlockedGroupIds.Any(x => string.Equals(x, groupId, StringComparison.OrdinalIgnoreCase))) return;
+
+        var existing = _store.Groups.FirstOrDefault(g =>
+            string.Equals(g.Id, groupId, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            // Only the creator can change the group details. Other invites are ignored.
+            if (!string.Equals(existing.CreatorUserId, senderId, StringComparison.OrdinalIgnoreCase)) return;
+            var roster = WithoutLeft(members, existing.LeftUserIds);
+            if (roster.Count < 2) return;
+            existing.Name = name;
+            existing.Members = roster;
+            Group.EnsurePeers(_store, existing);
+            state.ChangedGroups.Add(existing);
+            return;
+        }
+
+        var creatorName = Group.CleanText(contact.Name, 40);
+        if (creatorName.Length == 0) creatorName = "Contact";
+        var now = _now().ToUnixTimeSeconds();
+        var pending = _store.GroupInvites.FirstOrDefault(i =>
+            string.Equals(i.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (pending is not null)
+        {
+            if (!string.Equals(pending.CreatorUserId, senderId, StringComparison.OrdinalIgnoreCase)) return;
+            var roster = WithoutLeft(members, pending.LeftUserIds);
+            if (roster.Count < 2) return;
+            pending.GroupName = name;
+            pending.CreatorName = creatorName;
+            pending.CreatedAt = env.Timestamp > 0 ? env.Timestamp : pending.CreatedAt;
+            pending.Members = roster;
+            Group.EnsurePeers(_store, pending);
+            state.ChangedGroupInvites.Add(pending);
+            return;
+        }
+
+        var invite = new GroupInvite
+        {
+            GroupId = groupId,
+            GroupName = name,
+            CreatorUserId = senderId,
+            CreatorName = creatorName,
+            CreatedAt = env.Timestamp > 0 ? env.Timestamp : now,
+            ReceivedAt = now,
+            Members = members,
+        };
+        Group.EnsurePeers(_store, invite);
+        _store.GroupInvites.Add(invite);
+        state.AddedGroupInvites.Add(invite);
+    }
+
+    private void HandleGroupLeave(Contact contact, ChatEnvelope env, ReceiveState state)
+    {
+        var groupId = (env.GroupId ?? "").Trim().ToLowerInvariant();
+        if (!MediaStore.IsValidMediaId(groupId)) return;
+        var senderId = contact.UserId.ToLowerInvariant();
+        if (string.Equals(senderId, Account.UserId, StringComparison.OrdinalIgnoreCase)) return;
+
+        var group = _store.Groups.FirstOrDefault(g =>
+            string.Equals(g.Id, groupId, StringComparison.OrdinalIgnoreCase));
+        if (group is not null)
+        {
+            if (!group.HasMember(senderId)) return;
+            group.Members.RemoveAll(m => string.Equals(m.UserId, senderId, StringComparison.OrdinalIgnoreCase));
+            group.PendingInvites.RemoveAll(x => string.Equals(x, senderId, StringComparison.OrdinalIgnoreCase));
+            MarkLeft(group.LeftUserIds, senderId);
+            state.ChangedGroups.Add(group);
+            return;
+        }
+
+        var invite = _store.GroupInvites.FirstOrDefault(i =>
+            string.Equals(i.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (invite is null) return;
+        if (!invite.Members.Any(m => string.Equals(m.UserId, senderId, StringComparison.OrdinalIgnoreCase))) return;
+        if (string.Equals(invite.CreatorUserId, senderId, StringComparison.OrdinalIgnoreCase))
+        {
+            // The creator left before this invite was accepted. Drop the invite.
+            _store.GroupInvites.Remove(invite);
+            state.RemovedInviteGroupIds.Add(invite.GroupId);
+            return;
+        }
+        invite.Members.RemoveAll(m => string.Equals(m.UserId, senderId, StringComparison.OrdinalIgnoreCase));
+        MarkLeft(invite.LeftUserIds, senderId);
+        state.ChangedGroupInvites.Add(invite);
+    }
+
+    private static void MarkLeft(List<string> left, string userId)
+    {
+        var id = userId.ToLowerInvariant();
+        if (!left.Any(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase))) left.Add(id);
+    }
+
+    private static List<Invite> WithoutLeft(List<Invite> members, List<string> left)
+    {
+        if (left.Count == 0) return members;
+        return members
+            .Where(m => !left.Any(x => string.Equals(x, m.UserId, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+    }
+
+    private void HandleGroupText(Contact contact, ChatEnvelope env, List<(Group, ChatMessage)> groupOutput)
+    {
+        var group = FindGroup(env.GroupId);
+        if (group is null || !group.HasMember(contact.UserId)) return;
+        var text = env.Body ?? "";
+        if (text.Length == 0 || text.Length > 8000) return;
+        groupOutput.Add((group, new ChatMessage
+        {
+            FromMe = false,
+            FromUserId = contact.UserId.ToLowerInvariant(),
+            SenderName = group.MemberName(contact.UserId),
+            Text = text,
+            Timestamp = env.Timestamp > 0 ? env.Timestamp : _now().ToUnixTimeSeconds(),
+        }));
+    }
+
+    private void HandleGroupMediaChunk(Contact contact, ChatEnvelope env,
+        List<(Contact, ChatMessage)> output, List<(Group, ChatMessage)> groupOutput)
+    {
+        var group = FindGroup(env.GroupId);
+        if (group is null || !group.HasMember(contact.UserId)) return;
+        HandleMediaChunkCore(contact, group, env, output, groupOutput);
+    }
+
+    private void HandleMediaChunkCore(Contact contact, Group? group, ChatEnvelope env,
+        List<(Contact, ChatMessage)> output, List<(Group, ChatMessage)> groupOutput)
     {
         if (_media is null)
             throw new FormatException("Media storage is not ready.");
@@ -488,12 +1233,13 @@ public sealed class Messenger
         if (data.Length != expectedLen)
             throw new FormatException("Bad media chunk length.");
 
-        var key = contact.Id + ":" + transferId;
+        var key = (group is null ? contact.Id : "g:" + group.Id + ":" + contact.Id) + ":" + transferId;
         if (!_pendingMedia.TryGetValue(key, out var pending))
         {
             pending = new PendingMedia
             {
                 Contact = contact,
+                Group = group,
                 Kind = env.Kind!,
                 FileName = MediaTypes.CleanFileName(env.FileName),
                 Mime = env.Mime!,
@@ -535,7 +1281,7 @@ public sealed class Messenger
         }
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        output.Add((contact, new ChatMessage
+        var message = new ChatMessage
         {
             FromMe = false,
             Kind = pending.Kind,
@@ -545,23 +1291,86 @@ public sealed class Messenger
             Size = pending.Size,
             Text = pending.Caption,
             Timestamp = pending.Timestamp > 0 ? pending.Timestamp : now,
-        }));
+        };
+        if (group is null)
+        {
+            output.Add((contact, message));
+        }
+        else
+        {
+            message.FromUserId = contact.UserId.ToLowerInvariant();
+            message.SenderName = group.MemberName(contact.UserId);
+            groupOutput.Add((group, message));
+        }
+    }
+
+    private void HandleProfile(Contact contact, ChatEnvelope env)
+    {
+        if (_media is null) return;
+        var version = env.AvatarId ?? "";
+        if (version.Length == 0)
+        {
+            var old = contact.AvatarId ?? "";
+            contact.AvatarId = "";
+            contact.AvatarVersion = "";
+            if (old.Length > 0) DeleteMediaIfUnused(old);
+            return;
+        }
+        if (!MediaStore.IsValidMediaId(version)) return;
+        var data = env.Avatar;
+        if (!AvatarLimits.IsValidImage(data)) return;
+        version = version.ToLowerInvariant();
+        if (string.Equals(contact.AvatarVersion, version, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrEmpty(contact.AvatarId) && _media.Exists(contact.AvatarId))
+            return;
+
+        var localId = Bytes.BytesToHex(Bytes.Random(16));
+        try
+        {
+            _media.Save(localId, data!);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or MediaStoreException or KestrelCryptoException)
+        {
+            return; // The profile picture could not be saved. Keep the old one.
+        }
+        var previous = contact.AvatarId ?? "";
+        contact.AvatarId = localId;
+        contact.AvatarVersion = version;
+        if (previous.Length > 0 && !string.Equals(previous, localId, StringComparison.OrdinalIgnoreCase))
+            DeleteMediaIfUnused(previous);
+    }
+
+    private void DeleteMediaIfUnused(string mediaId)
+    {
+        if (_media is null || string.IsNullOrWhiteSpace(mediaId)) return;
+        if (_store.IsMediaUsed(mediaId)) return;
+        try { _media.Delete(mediaId); }
+        catch { /* best effort */ }
     }
 
     public Task HeartbeatAsync(CancellationToken ct = default) =>
         _relay.HeartbeatAsync(Account.MailboxId, Account.ReadKey, ct);
 
+    /// <summary>Get the online state and last heartbeat time of a contact. Returns null if unknown.</summary>
+    public async Task<ContactPresence?> GetPresenceAsync(Contact contact, CancellationToken ct = default)
+    {
+        if (contact is null) throw new ArgumentNullException(nameof(contact));
+        try
+        {
+            var (online, lastSeen) = await _relay.StatusAsync(contact.MailboxId, ct).ConfigureAwait(false);
+            return new ContactPresence(online, lastSeen is > 0 ? lastSeen : null);
+        }
+        catch (Exception)
+        {
+            // Unknown mailbox, Tor is off or the relay is down.
+            return null;
+        }
+    }
+
     /// <summary>Check whether a contact is online. Returns null if unknown.</summary>
     public async Task<bool?> IsOnlineAsync(Contact contact, CancellationToken ct = default)
     {
-        try
-        {
-            var (online, _) = await _relay.StatusAsync(contact.MailboxId, ct).ConfigureAwait(false);
-            return online;
-        }
-        catch (RelayException)
-        {
-            return null;
-        }
+        var presence = await GetPresenceAsync(contact, ct).ConfigureAwait(false);
+        return presence?.Online;
     }
 }

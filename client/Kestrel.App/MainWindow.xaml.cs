@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -14,16 +16,123 @@ using Kestrel.Core.Storage;
 
 namespace Kestrel.App;
 
-public sealed class ContactItem
+public sealed class ContactItem : INotifyPropertyChanged
 {
+    private static readonly Brush OnlineBrush = FrozenBrush(0x4A, 0xDE, 0x80);
+    private static readonly Brush OfflineBrush = FrozenBrush(0x5A, 0x64, 0x75);
+    private string _statusText = "Last seen: unknown";
+    private Brush _presenceBrush = OfflineBrush;
+    private ImageSource? _avatar;
+
     public required Contact Contact { get; init; }
     public string Name => Contact.Name;
-    public string StatusText { get; set; } = "";
+    public string Initial => AvatarImage.InitialOf(Contact.Name);
+
+    public string StatusText
+    {
+        get => _statusText;
+        private set
+        {
+            if (_statusText == value) return;
+            _statusText = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public Brush PresenceBrush
+    {
+        get => _presenceBrush;
+        private set
+        {
+            if (ReferenceEquals(_presenceBrush, value)) return;
+            _presenceBrush = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public ImageSource? Avatar
+    {
+        get => _avatar;
+        private set
+        {
+            if (ReferenceEquals(_avatar, value)) return;
+            _avatar = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(AvatarVisibility));
+            OnPropertyChanged(nameof(InitialVisibility));
+        }
+    }
+
+    public Visibility AvatarVisibility => _avatar is null ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility InitialVisibility => _avatar is null ? Visibility.Visible : Visibility.Collapsed;
+
+    public void SetPresence(bool online, string text)
+    {
+        PresenceBrush = online ? OnlineBrush : OfflineBrush;
+        StatusText = text;
+    }
+
+    public void SetAvatar(ImageSource? image) => Avatar = image;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    private static Brush FrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+}
+
+public sealed class GroupItem : INotifyPropertyChanged
+{
+    public required Group Group { get; init; }
+    public string Name => Group.Name;
+    public string Initial => AvatarImage.InitialOf(Group.Name);
+    public string CountText => Group.Members.Count == 1 ? "1 member" : $"{Group.Members.Count} members";
+    public string MembersText => "Members: " + string.Join(", ", Group.Members.Select(m => Group.MemberName(m.UserId)));
+
+    public void Refresh()
+    {
+        OnPropertyChanged(nameof(Name));
+        OnPropertyChanged(nameof(Initial));
+        OnPropertyChanged(nameof(CountText));
+        OnPropertyChanged(nameof(MembersText));
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged(string name) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public sealed class InviteItem : INotifyPropertyChanged
+{
+    public required GroupInvite Invite { get; init; }
+    public string GroupName => Invite.GroupName;
+    public string Initial => AvatarImage.InitialOf(Invite.GroupName);
+    public string FromText => "From " + (string.IsNullOrWhiteSpace(Invite.CreatorName) ? "Contact" : Invite.CreatorName);
+    public string MembersText => "Members: " + string.Join(", ", Invite.Members.Select(m => Group.DisplayName(m)));
+
+    public void Refresh()
+    {
+        OnPropertyChanged(nameof(GroupName));
+        OnPropertyChanged(nameof(Initial));
+        OnPropertyChanged(nameof(FromText));
+        OnPropertyChanged(nameof(MembersText));
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged(string name) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
 public sealed class MessageItem
 {
     public string Text { get; init; } = "";
+    public string SenderName { get; init; } = "";
+    public Visibility SenderVisibility { get; init; } = Visibility.Collapsed;
     public string TimeText { get; init; } = "";
     public HorizontalAlignment Alignment { get; init; }
     public Brush Background { get; init; } = Brushes.Transparent;
@@ -56,11 +165,18 @@ public partial class MainWindow : Window
     private Messenger? _messenger;
     private MediaStore? _mediaStore;
     private readonly Dictionary<string, ImageSource?> _previewCache = new();
+    private readonly Dictionary<string, ImageSource?> _avatarCache = new();
     private readonly ObservableCollection<ContactItem> _contacts = new();
+    private readonly ObservableCollection<GroupItem> _groups = new();
+    private readonly ObservableCollection<InviteItem> _invites = new();
     private readonly List<MessageItem> _messages = new();
     private Contact? _selected;
+    private Group? _selectedGroup;
+    private bool _syncingSelection;
     private DispatcherTimer? _receiveTimer;
     private DispatcherTimer? _heartbeatTimer;
+    private DispatcherTimer? _presenceTimer;
+    private readonly SemaphoreSlim _presenceLock = new(1, 1);
     private readonly Random _rng = new();
     private readonly SemaphoreSlim _netLock = new(1, 1);
     private TorRunner? _tor;
@@ -75,6 +191,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         Theme.UseDarkTitleBar(this);
         ContactsList.ItemsSource = _contacts;
+        GroupsList.ItemsSource = _groups;
+        InvitesList.ItemsSource = _invites;
         Loaded += MainWindow_Loaded;
         Closed += (_, _) => StopSession();
     }
@@ -299,11 +417,46 @@ public partial class MainWindow : Window
 
         _mediaStore = new MediaStore(_dataDir, _store.Account.ReadKey);
         _previewCache.Clear();
+        _avatarCache.Clear();
         HeaderName.Text = _store.Account.Name;
         HeaderId.Text = "Your private messenger";
-        _contacts.Clear();
-        foreach (var c in _store.Contacts) _contacts.Add(new ContactItem { Contact = c });
-        ContactsList.SelectedIndex = _contacts.Count > 0 ? 0 : -1;
+        UpdateHeaderAvatar();
+        _syncingSelection = true;
+        try
+        {
+            _contacts.Clear();
+            _groups.Clear();
+            _invites.Clear();
+            _selected = null;
+            _selectedGroup = null;
+            ContactsList.SelectedItem = null;
+            GroupsList.SelectedItem = null;
+            foreach (var c in _store.Contacts.Where(c => !c.GroupOnly))
+            {
+                var item = new ContactItem { Contact = c };
+                ApplyContactAvatar(item);
+                _contacts.Add(item);
+            }
+            foreach (var g in _store.Groups) _groups.Add(new GroupItem { Group = g });
+            foreach (var i in _store.GroupInvites) _invites.Add(new InviteItem { Invite = i });
+            UpdateGroupsHeader();
+            if (_contacts.Count > 0)
+            {
+                ContactsList.SelectedIndex = 0;
+                _selected = (_contacts[0]).Contact;
+            }
+            else if (_groups.Count > 0)
+            {
+                GroupsList.SelectedIndex = 0;
+                _selectedGroup = _groups[0].Group;
+            }
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        RefreshMessages();
+        UpdateComposerState();
         ShowPanel(MainPanel);
         UpdateEmptyHint();
         await ResumeWithTorAsync();
@@ -381,17 +534,26 @@ public partial class MainWindow : Window
         _heartbeatTimer.Tick += async (_, _) => await HeartbeatTick();
         _heartbeatTimer.Interval = HeartbeatSchedule.NextDelay(_rng);
         _heartbeatTimer.Start();
+
+        _presenceTimer?.Stop();
+        _presenceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        _presenceTimer.Tick += async (_, _) => await RefreshPresenceAsync();
+        _presenceTimer.Start();
+        _ = RefreshPresenceAsync();
     }
 
     private void StopSession()
     {
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
+        _presenceTimer?.Stop();
+        _presenceTimer = null;
         _relay?.Dispose();
         _relay = null;
         _messenger = null;
         _mediaStore = null;
         _previewCache.Clear();
+        _avatarCache.Clear();
         lock (_vault ?? new object()) _vault?.Lock();
         _vault = null;
         _store = null;
@@ -417,6 +579,9 @@ public partial class MainWindow : Window
             }
             // Try pending contact requests even when receiving failed.
             var sentRequests = await messenger.SendPendingContactRequestsAsync();
+            var sentProfiles = await messenger.SendPendingProfilesAsync();
+            var sentGroupInvites = await messenger.SendPendingGroupInvitesAsync();
+            var sentGroupLeaves = await messenger.SendPendingGroupLeavesAsync();
             await Dispatcher.InvokeAsync(() =>
             {
                 if (_store is null) return;
@@ -432,16 +597,66 @@ public partial class MainWindow : Window
                 {
                     if (_contacts.Any(i => i.Contact.UserId == contact.UserId)) continue;
                     var item = new ContactItem { Contact = contact };
+                    ApplyContactAvatar(item);
                     _contacts.Add(item);
                     addedNames.Add(contact.Name);
                     firstAdded ??= item;
                 }
-                if (_selected is null && firstAdded is not null)
-                    ContactsList.SelectedItem = firstAdded;
-                if (got.Messages.Count > 0)
+                var addedInviteNames = new List<string>();
+                foreach (var invite in got.AddedGroupInvites)
+                {
+                    if (_invites.Any(i => string.Equals(i.Invite.GroupId, invite.GroupId, StringComparison.OrdinalIgnoreCase))) continue;
+                    _invites.Add(new InviteItem { Invite = invite });
+                    addedInviteNames.Add(invite.GroupName);
+                }
+                foreach (var invite in got.ChangedGroupInvites)
+                {
+                    var item = _invites.FirstOrDefault(i => string.Equals(i.Invite.GroupId, invite.GroupId, StringComparison.OrdinalIgnoreCase));
+                    if (item is null)
+                    {
+                        _invites.Add(new InviteItem { Invite = invite });
+                        addedInviteNames.Add(invite.GroupName);
+                    }
+                    else item.Refresh();
+                }
+                var removedInvites = 0;
+                foreach (var groupId in got.RemovedInviteGroupIds)
+                {
+                    var item = _invites.FirstOrDefault(i => string.Equals(i.Invite.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+                    if (item is null) continue;
+                    _invites.Remove(item);
+                    removedInvites++;
+                }
+                foreach (var group in got.ChangedGroups)
+                {
+                    var item = _groups.FirstOrDefault(i => i.Group == group ||
+                        string.Equals(i.Group.Id, group.Id, StringComparison.OrdinalIgnoreCase));
+                    item?.Refresh();
+                }
+                UpdateGroupsHeader();
+                RefreshGroupHeader();
+                RefreshContactAvatars();
+                if (_selected is null && _selectedGroup is null)
+                {
+                    if (firstAdded is not null) ContactsList.SelectedItem = firstAdded;
+                }
+                UpdateEmptyHint();
+                if (got.Messages.Count > 0 || got.GroupMessages.Count > 0)
                 {
                     RefreshMessages();
                     StatusText.Text = "New message received.";
+                }
+                else if (addedInviteNames.Count == 1)
+                {
+                    StatusText.Text = $"New group invite: {addedInviteNames[0]}. Choose Accept or Decline.";
+                }
+                else if (addedInviteNames.Count > 1)
+                {
+                    StatusText.Text = "New group invites. Choose Accept or Decline.";
+                }
+                else if (removedInvites > 0)
+                {
+                    StatusText.Text = removedInvites == 1 ? "A group invite was canceled." : "Group invites were canceled.";
                 }
                 else if (addedNames.Count == 1)
                 {
@@ -457,7 +672,23 @@ public partial class MainWindow : Window
                         ? "Your invite was sent to a new contact."
                         : "Your invite was sent to new contacts.";
                 }
-                UpdateOnlineStatus();
+                else if (sentProfiles > 0)
+                {
+                    StatusText.Text = "Your profile was sent to your contacts.";
+                }
+                else if (sentGroupInvites > 0)
+                {
+                    StatusText.Text = sentGroupInvites == 1
+                        ? "A group invite was sent."
+                        : "Group invites were sent.";
+                }
+                else if (sentGroupLeaves > 0)
+                {
+                    StatusText.Text = sentGroupLeaves == 1
+                        ? "Group leave notice sent."
+                        : "Group leave notices sent.";
+                }
+                if (firstAdded is not null) _ = RefreshPresenceAsync();
             });
         }
         finally
@@ -466,24 +697,120 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateOnlineStatus()
+    private async Task RefreshPresenceAsync()
     {
-        // Status endpoint is public in API v1. It shows the mailbox heartbeat.
-        // We refresh it in the background so it never blocks the UI.
-        var messenger = _messenger;
-        var contacts = _contacts.ToList();
-        if (messenger is null || contacts.Count == 0) return;
-        _ = Task.Run(async () =>
+        // Status endpoint is public in API v1. It shows the mailbox heartbeat
+        // and the time of the last heartbeat. Check contacts in parallel with a
+        // short timeout so one slow contact cannot block the list. When the
+        // status is unknown, the green light is cleared.
+        if (!await _presenceLock.WaitAsync(0)) return;
+        try
         {
-            foreach (var item in contacts)
+            var items = _contacts.ToList();
+            if (items.Count == 0) return;
+            var tasks = new List<Task<(ContactItem Item, ContactPresence? Presence)>>();
+            foreach (var item in items)
             {
-                var online = await messenger.IsOnlineAsync(item.Contact);
-                await Dispatcher.InvokeAsync(() =>
-                {
-                    item.StatusText = online == true ? "Online" : online == false ? "Offline" : "";
-                });
+                var messenger = _messenger;
+                if (messenger is null) break;
+                tasks.Add(GetPresenceWithTimeoutAsync(messenger, item));
             }
-        });
+            if (tasks.Count == 0) return;
+            var results = await Task.WhenAll(tasks);
+            foreach (var (item, presence) in results)
+            {
+                if (_store is null || !_contacts.Contains(item)) continue;
+                if (presence is null)
+                    item.SetPresence(false, "Last seen: unknown");
+                else if (presence.Online)
+                    item.SetPresence(true, "Online");
+                else
+                    item.SetPresence(false, presence.LastSeen is long ts
+                        ? "Last seen " + FormatLastSeen(ts)
+                        : "Last seen: unknown");
+            }
+        }
+        finally
+        {
+            _presenceLock.Release();
+        }
+    }
+
+    private static async Task<(ContactItem Item, ContactPresence? Presence)> GetPresenceWithTimeoutAsync(
+        Messenger messenger, ContactItem item)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var presence = await messenger.GetPresenceAsync(item.Contact, cts.Token);
+        return (item, presence);
+    }
+
+    private void ClearPresence()
+    {
+        foreach (var item in _contacts) item.SetPresence(false, "Last seen: unknown");
+    }
+
+    private static string FormatLastSeen(long unixSeconds)
+    {
+        var t = DateTimeOffset.FromUnixTimeSeconds(unixSeconds).ToLocalTime();
+        var now = DateTimeOffset.Now;
+        var diff = now - t;
+        if (diff < TimeSpan.Zero) diff = TimeSpan.Zero;
+        if (diff.TotalMinutes < 1) return "just now";
+        if (diff.TotalMinutes < 60) return $"{(int)diff.TotalMinutes} min ago";
+        if (t.Date == now.Date) return "today " + t.ToString("HH:mm");
+        if (t.Date == now.Date.AddDays(-1)) return "yesterday " + t.ToString("HH:mm");
+        return t.ToString("dd-MM-yyyy HH:mm");
+    }
+
+    private ImageSource? LoadAvatarImage(string? mediaId, int maxWidth)
+    {
+        if (_mediaStore is null || string.IsNullOrWhiteSpace(mediaId) || !MediaStore.IsValidMediaId(mediaId)) return null;
+        var key = mediaId.ToLowerInvariant() + ":" + maxWidth;
+        if (_avatarCache.TryGetValue(key, out var cached)) return cached;
+        ImageSource? result = null;
+        try
+        {
+            result = ImageCodec.Decode(_mediaStore.Read(mediaId), maxWidth);
+        }
+        catch
+        {
+            result = null;
+        }
+        _avatarCache[key] = result;
+        return result;
+    }
+
+    private void ApplyContactAvatar(ContactItem item) =>
+        item.SetAvatar(LoadAvatarImage(item.Contact.AvatarId, 96));
+
+    private void RefreshContactAvatars()
+    {
+        foreach (var item in _contacts) ApplyContactAvatar(item);
+    }
+
+    private byte[]? LoadOwnAvatarBytes()
+    {
+        if (_store?.Account is null || _mediaStore is null) return null;
+        var id = _store.Account.AvatarId ?? "";
+        if (!MediaStore.IsValidMediaId(id)) return null;
+        try
+        {
+            return _mediaStore.Read(id);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void UpdateHeaderAvatar()
+    {
+        var image = LoadAvatarImage(_store?.Account?.AvatarId, 96);
+        HeaderAvatarBrush.ImageSource = image;
+        HeaderAvatarImage.Visibility = image is null ? Visibility.Collapsed : Visibility.Visible;
+        HeaderAvatarPlaceholder.Visibility = image is null ? Visibility.Visible : Visibility.Collapsed;
+        HeaderAvatarInitial.Visibility = image is null ? Visibility.Visible : Visibility.Collapsed;
+        HeaderAvatarInitial.Text = AvatarImage.InitialOf(_store?.Account?.Name);
     }
 
     private async Task HeartbeatTick()
@@ -509,9 +836,106 @@ public partial class MainWindow : Window
 
     // ---------- Contacts and messages ----------
 
+    private List<ChatMessage>? CurrentMessages => _selectedGroup?.Messages ?? _selected?.Messages;
+
+    private void UpdateGroupsHeader()
+    {
+        var invitesVisible = _invites.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        InvitesHeader.Visibility = invitesVisible;
+        InvitesScroll.Visibility = invitesVisible;
+        var groupsVisible = _groups.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        GroupsHeader.Visibility = groupsVisible;
+        GroupsList.Visibility = groupsVisible;
+    }
+
+    private void RefreshGroupHeader()
+    {
+        var group = _selectedGroup;
+        if (group is null)
+        {
+            GroupHeader.Visibility = Visibility.Collapsed;
+            GroupHeaderName.Text = "";
+            GroupHeaderMembers.Text = "";
+            return;
+        }
+        GroupHeader.Visibility = Visibility.Visible;
+        GroupHeaderName.Text = group.Name;
+        var selfId = _store?.Account?.UserId ?? "";
+        var names = group.Members.Select(m =>
+            string.Equals(m.UserId, selfId, StringComparison.OrdinalIgnoreCase)
+                ? Group.DisplayName(m) + " (you)"
+                : Group.DisplayName(m));
+        GroupHeaderMembers.Text = $"Members ({group.Members.Count}): " + string.Join(", ", names);
+    }
+
+    private void SelectGroup(GroupItem item)
+    {
+        _syncingSelection = true;
+        try
+        {
+            ContactsList.SelectedItem = null;
+            GroupsList.SelectedItem = item;
+            _selected = null;
+            _selectedGroup = item.Group;
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        RefreshMessages();
+        UpdateComposerState();
+        UpdateEmptyHint();
+    }
+
     private void ContactsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        _selected = (ContactsList.SelectedItem as ContactItem)?.Contact;
+        if (_syncingSelection) return;
+        _syncingSelection = true;
+        try
+        {
+            if (ContactsList.SelectedItem is ContactItem item)
+            {
+                _selected = item.Contact;
+                _selectedGroup = null;
+                GroupsList.SelectedItem = null;
+            }
+            else if (GroupsList.SelectedItem is null)
+            {
+                _selected = null;
+                _selectedGroup = null;
+            }
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        RefreshMessages();
+        UpdateComposerState();
+        UpdateEmptyHint();
+    }
+
+    private void GroupsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingSelection) return;
+        _syncingSelection = true;
+        try
+        {
+            if (GroupsList.SelectedItem is GroupItem item)
+            {
+                _selectedGroup = item.Group;
+                _selected = null;
+                ContactsList.SelectedItem = null;
+            }
+            else if (ContactsList.SelectedItem is null)
+            {
+                _selected = null;
+                _selectedGroup = null;
+            }
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
         RefreshMessages();
         UpdateComposerState();
         UpdateEmptyHint();
@@ -519,7 +943,7 @@ public partial class MainWindow : Window
 
     private void UpdateComposerState()
     {
-        var can = _selected is not null;
+        var can = _selected is not null || _selectedGroup is not null;
         InputBox.IsEnabled = can;
         SendButton.IsEnabled = can;
         MediaButton.IsEnabled = can;
@@ -527,14 +951,21 @@ public partial class MainWindow : Window
 
     private void UpdateEmptyHint()
     {
-        if (_selected is null)
+        if (_selected is null && _selectedGroup is null)
         {
-            EmptyHint.Text = _contacts.Count == 0
-                ? "No contacts yet.\nClick Add contact to add a friend."
-                : "No contact selected.";
+            if (_contacts.Count == 0 && _groups.Count == 0)
+            {
+                EmptyHint.Text = _invites.Count > 0
+                    ? "No conversation selected.\nChoose Accept or Decline for the group invite in the sidebar."
+                    : "No contacts or groups yet.\nClick Add contact to add a friend, or New group to make a group.";
+            }
+            else
+            {
+                EmptyHint.Text = "No conversation selected.";
+            }
             EmptyHint.Visibility = Visibility.Visible;
         }
-        else if (_selected.Messages.Count == 0)
+        else if ((CurrentMessages?.Count ?? 0) == 0)
         {
             EmptyHint.Text = "No messages yet.\nWrite a message below.";
             EmptyHint.Visibility = Visibility.Visible;
@@ -548,11 +979,19 @@ public partial class MainWindow : Window
     private void RefreshMessages()
     {
         _messages.Clear();
-        if (_selected is not null)
+        RefreshGroupHeader();
+        var group = _selectedGroup;
+        var messages = CurrentMessages;
+        if (messages is not null)
         {
-            foreach (var m in _selected.Messages)
+            foreach (var m in messages)
             {
                 var time = DateTimeOffset.FromUnixTimeSeconds(m.Timestamp).ToLocalTime().ToString("dd-MM HH:mm");
+                var showSender = group is not null && !m.FromMe;
+                var senderName = showSender
+                    ? (string.IsNullOrWhiteSpace(m.SenderName) ? group!.MemberName(m.FromUserId) : m.SenderName)
+                    : "";
+                var senderVisibility = showSender ? Visibility.Visible : Visibility.Collapsed;
                 if (m.IsMedia)
                 {
                     var kindText = m.Kind == "video" ? "Video" : "Image";
@@ -565,6 +1004,8 @@ public partial class MainWindow : Window
                     }
                     _messages.Add(new MessageItem
                     {
+                        SenderName = senderName,
+                        SenderVisibility = senderVisibility,
                         TimeText = time,
                         Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                         Background = m.FromMe ? MineBrush : TheirBrush,
@@ -584,6 +1025,8 @@ public partial class MainWindow : Window
                     _messages.Add(new MessageItem
                     {
                         Text = m.Text,
+                        SenderName = senderName,
+                        SenderVisibility = senderVisibility,
                         TimeText = time,
                         Alignment = m.FromMe ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                         Background = m.FromMe ? MineBrush : TheirBrush,
@@ -628,9 +1071,10 @@ public partial class MainWindow : Window
 
     private void MediaOpen_Click(object sender, RoutedEventArgs e)
     {
-        if (_selected is null || _mediaStore is null) return;
+        var messages = CurrentMessages;
+        if (messages is null || _mediaStore is null) return;
         if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
-        var msg = _selected.Messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
+        var msg = messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
         if (msg is null) return;
         var win = new MediaViewerWindow(_mediaStore, msg) { Owner = this };
         win.ShowDialog();
@@ -638,10 +1082,10 @@ public partial class MainWindow : Window
 
     private async void MediaSave_Click(object sender, RoutedEventArgs e)
     {
-        if (_mediaStore is null) return;
+        var messages = CurrentMessages;
+        if (_mediaStore is null || messages is null) return;
         if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
-        if (_selected is null) return;
-        var msg = _selected.Messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
+        var msg = messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
         if (msg is null) return;
         var kindText = msg.Kind == "video" ? "video" : "image";
         var fileName = MediaTypes.CleanFileName(msg.FileName);
@@ -674,10 +1118,10 @@ public partial class MainWindow : Window
 
     private async void MediaDelete_Click(object sender, RoutedEventArgs e)
     {
-        if (_mediaStore is null || _store is null || _selected is null) return;
+        var messages = CurrentMessages;
+        if (_mediaStore is null || _store is null || messages is null) return;
         if ((sender as FrameworkElement)?.Tag is not string mediaId) return;
-        var contact = _selected;
-        var msg = contact.Messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
+        var msg = messages.FirstOrDefault(m => m.IsMedia && m.MediaId == mediaId);
         if (msg is null) return;
         var kindText = msg.Kind == "video" ? "video" : "image";
         var answer = MessageBox.Show(
@@ -689,11 +1133,10 @@ public partial class MainWindow : Window
         {
             if (_store is null || _mediaStore is null) return;
             // Receiving can add messages while the question is open. Check again.
-            if (!contact.Messages.Contains(msg)) return;
-            contact.Messages.Remove(msg);
-            // Keep the sealed file if another message still points to the same media.
-            var stillUsed = _store.Contacts.Any(c => c.Messages.Any(m => m.IsMedia && m.MediaId == mediaId));
-            if (!stillUsed) _mediaStore.Delete(mediaId);
+            if (!messages.Contains(msg)) return;
+            messages.Remove(msg);
+            // Keep the sealed file if a message or profile picture still points to it.
+            if (!_store.IsMediaUsed(mediaId)) _mediaStore.Delete(mediaId);
             SaveStore();
             _previewCache.Remove(mediaId);
             RefreshMessages();
@@ -717,7 +1160,7 @@ public partial class MainWindow : Window
 
     private async void SendButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_selected is null || _messenger is null) return;
+        if ((_selected is null && _selectedGroup is null) || _messenger is null) return;
         var text = InputBox.Text.Trim();
         if (text.Length == 0) return;
         if (text.Length > 8000)
@@ -726,6 +1169,7 @@ public partial class MainWindow : Window
             return;
         }
         var contact = _selected;
+        var group = _selectedGroup;
         var messenger = _messenger;
         // Clear the box now so the user can type and send the next message.
         // The lock is held only for one packet, so text goes out between media chunks.
@@ -733,9 +1177,20 @@ public partial class MainWindow : Window
         await _netLock.WaitAsync();
         try
         {
-            await messenger.SendTextAsync(contact, text);
-            RefreshMessages();
-            StatusText.Text = "Message sent.";
+            if (group is not null)
+            {
+                var result = await messenger.SendGroupTextAsync(group, text);
+                RefreshMessages();
+                StatusText.Text = result.Sent == result.Total
+                    ? "Message sent to the group."
+                    : $"Message sent to {result.Sent} of {result.Total} members.";
+            }
+            else if (contact is not null)
+            {
+                await messenger.SendTextAsync(contact, text);
+                RefreshMessages();
+                StatusText.Text = "Message sent.";
+            }
         }
         catch (Exception ex)
         {
@@ -751,7 +1206,7 @@ public partial class MainWindow : Window
 
     private async void MediaButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_selected is null || _messenger is null || _mediaStore is null) return;
+        if ((_selected is null && _selectedGroup is null) || _messenger is null || _mediaStore is null) return;
         var dlg = new OpenFileDialog
         {
             Title = "Send image or video",
@@ -792,6 +1247,7 @@ public partial class MainWindow : Window
         }
 
         var contact = _selected;
+        var group = _selectedGroup;
         var messenger = _messenger;
         var kind = info.Kind;
         var kindText = kind == "video" ? "Video" : "Image";
@@ -801,7 +1257,9 @@ public partial class MainWindow : Window
         {
             var bytes = await File.ReadAllBytesAsync(path);
             // Seal the file and prepare the transfer off the UI thread.
-            var transfer = await Task.Run(() => messenger.PrepareMedia(contact, bytes, kind, fileName, mime, ""));
+            var transfer = await Task.Run(() => group is not null
+                ? messenger.PrepareGroupMedia(group, bytes, kind, fileName, mime, "")
+                : messenger.PrepareMedia(contact!, bytes, kind, fileName, mime, ""));
             var total = transfer.TotalChunks;
             while (transfer.SentChunks < total)
             {
@@ -811,7 +1269,8 @@ public partial class MainWindow : Window
                 try
                 {
                     if (_store is null || _messenger is null) return;
-                    await messenger.SendNextMediaChunkAsync(transfer);
+                    if (group is not null) await messenger.SendNextGroupMediaChunkAsync(transfer);
+                    else await messenger.SendNextMediaChunkAsync(transfer);
                 }
                 finally
                 {
@@ -822,7 +1281,12 @@ public partial class MainWindow : Window
                 await Task.Yield();
             }
             RefreshMessages();
-            StatusText.Text = kindText + " sent.";
+            if (group is not null)
+                StatusText.Text = transfer.SentMembers == transfer.TotalMembers
+                    ? kindText + " sent to the group."
+                    : $"{kindText} sent to {transfer.SentMembers} of {transfer.TotalMembers} members.";
+            else
+                StatusText.Text = kindText + " sent.";
         }
         catch (Exception ex)
         {
@@ -831,6 +1295,75 @@ public partial class MainWindow : Window
     }
 
     // ---------- Buttons ----------
+
+    private async void ProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store?.Account is null || _vault is null || _mediaStore is null) return;
+        var current = LoadOwnAvatarBytes();
+        var win = new ProfileWindow(_store.Account.Name, current) { Owner = this };
+        if (win.ShowDialog() != true) return;
+        var selected = win.ResultAvatar;
+        if (selected is null && current is null) return;
+        if (selected is not null && current is not null && selected.AsSpan().SequenceEqual(current)) return;
+
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store?.Account is null || _vault is null || _mediaStore is null) return;
+            var oldId = _store.Account.AvatarId ?? "";
+            try
+            {
+                if (selected is null)
+                {
+                    _store.Account.AvatarId = "";
+                }
+                else
+                {
+                    var newId = Bytes.BytesToHex(Bytes.Random(16));
+                    _mediaStore.Save(newId, selected);
+                    _store.Account.AvatarId = newId;
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("The profile picture was not saved: " + ex.Message, "Kestrel",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (oldId.Length > 0 && !_store.IsMediaUsed(oldId))
+            {
+                try { _mediaStore.Delete(oldId); } catch { /* best effort */ }
+            }
+            foreach (var c in _store.Contacts.Where(c => !c.GroupOnly)) c.ProfilePending = true;
+            SaveStore();
+            _avatarCache.Clear();
+            UpdateHeaderAvatar();
+            var count = _store.Contacts.Count(c => !c.GroupOnly);
+            var messenger = _messenger;
+            if (messenger is null)
+            {
+                StatusText.Text = count > 0 ? "Profile saved. Kestrel will send it when it connects." : "Profile saved.";
+                return;
+            }
+            try
+            {
+                var sent = await messenger.SendPendingProfilesAsync();
+                if (sent > 0)
+                    StatusText.Text = sent == 1 ? "Profile saved and sent to 1 contact." : $"Profile saved and sent to {sent} contacts.";
+                else
+                    StatusText.Text = count > 0 ? "Profile saved. Kestrel will send it to your contacts later." : "Profile saved.";
+            }
+            catch
+            {
+                if (MainPanel.Visibility == Visibility.Visible)
+                    StatusText.Text = "Profile saved. Kestrel will send it to your contacts later.";
+            }
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+    }
 
     private void InviteButton_Click(object sender, RoutedEventArgs e)
     {
@@ -860,8 +1393,29 @@ public partial class MainWindow : Window
         {
             if (_store is null) return;
             // A contact request may have added this contact while the dialog was open.
-            alreadyAdded = _store.Contacts.Any(c => c.UserId == contact.UserId);
-            if (!alreadyAdded)
+            var existing = _store.Contacts.FirstOrDefault(c => c.UserId == contact.UserId);
+            if (existing is not null && !existing.GroupOnly)
+            {
+                alreadyAdded = true;
+            }
+            else if (existing is not null)
+            {
+                // This person was a hidden group member. Keep the chat session
+                // and show the contact in the list.
+                existing.Name = contact.Name;
+                existing.MailboxId = contact.MailboxId;
+                existing.SignedPreKey = contact.SignedPreKey;
+                existing.SignedPreKeySig = contact.SignedPreKeySig;
+                existing.SignedPreKeyId = contact.SignedPreKeyId;
+                existing.OneTimePreKey = contact.OneTimePreKey;
+                existing.OneTimePreKeyId = contact.OneTimePreKeyId;
+                existing.GroupOnly = false;
+                existing.ProfilePending = true;
+                existing.ContactRequestPending = true;
+                contact = existing;
+                SaveStore();
+            }
+            else
             {
                 _store.Contacts.Add(contact);
                 SaveStore();
@@ -877,11 +1431,228 @@ public partial class MainWindow : Window
             return;
         }
         var item = new ContactItem { Contact = contact };
+        ApplyContactAvatar(item);
         _contacts.Add(item);
         ContactsList.SelectedItem = item;
-        UpdateOnlineStatus();
+        _ = RefreshPresenceAsync();
         StatusText.Text = $"Contact added. Sending your invite to {contact.Name}…";
         await SendContactRequestAsync(contact);
+    }
+
+    private async void InviteAccept_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store is null || _vault is null) return;
+        if ((sender as FrameworkElement)?.Tag is not InviteItem item) return;
+        var invite = item.Invite;
+        Group? group = null;
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null) return;
+            group = Group.AcceptInvite(_store, invite.GroupId, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (group is null) return;
+            SaveStore();
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+        _invites.Remove(item);
+        var groupItem = new GroupItem { Group = group };
+        _groups.Add(groupItem);
+        UpdateGroupsHeader();
+        SelectGroup(groupItem);
+        StatusText.Text = $"You joined {group.Name}.";
+    }
+
+    private async void InviteDecline_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store is null || _vault is null) return;
+        if ((sender as FrameworkElement)?.Tag is not InviteItem item) return;
+        var invite = item.Invite;
+        var answer = MessageBox.Show(
+            $"Decline the invite to {invite.GroupName}?\nYou will not join this group. Kestrel will ignore new invites for this group.",
+            "Kestrel", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return;
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null) return;
+            var notice = Group.DeclineInvite(_store, invite.GroupId);
+            if (notice is not null) SaveStore();
+            var messenger = _messenger;
+            if (notice is not null && messenger is not null)
+            {
+                try { await messenger.SendPendingGroupLeavesAsync(); }
+                catch { /* The notice stays in your folder and is sent later. */ }
+            }
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+        _invites.Remove(item);
+        UpdateGroupsHeader();
+        UpdateEmptyHint();
+        StatusText.Text = "Group invite declined.";
+    }
+
+    private async void LeaveGroupButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store is null || _vault is null || _mediaStore is null || _selectedGroup is null) return;
+        var group = _selectedGroup;
+        var answer = MessageBox.Show(
+            $"Leave {group.Name}?\nThe group and its messages are removed from your user folder. The other members are told that you left.",
+            "Kestrel", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return;
+        var left = false;
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null || _mediaStore is null) return;
+            // Receiving can change the group while the question is open. Check again.
+            if (!_store.Groups.Contains(group)) return;
+            // Take the media list now, under the lock, so a new image cannot slip in.
+            var mediaIds = group.Messages
+                .Where(m => m.IsMedia && !string.IsNullOrWhiteSpace(m.MediaId))
+                .Select(m => m.MediaId)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var notice = Group.Leave(_store, group.Id);
+            if (notice is null) return;
+            SaveStore();
+            foreach (var mediaId in mediaIds)
+            {
+                if (!_store.IsMediaUsed(mediaId))
+                {
+                    try { _mediaStore.Delete(mediaId); } catch { /* best effort */ }
+                }
+                _previewCache.Remove(mediaId);
+            }
+            _syncingSelection = true;
+            try
+            {
+                var groupItem = _groups.FirstOrDefault(i => i.Group == group);
+                if (groupItem is not null) _groups.Remove(groupItem);
+                _selected = null;
+                _selectedGroup = null;
+                GroupsList.SelectedItem = null;
+                ContactsList.SelectedItem = null;
+                if (_contacts.Count > 0)
+                {
+                    ContactsList.SelectedIndex = 0;
+                    _selected = _contacts[0].Contact;
+                }
+                else if (_groups.Count > 0)
+                {
+                    GroupsList.SelectedIndex = 0;
+                    _selectedGroup = _groups[0].Group;
+                }
+            }
+            finally
+            {
+                _syncingSelection = false;
+            }
+            UpdateGroupsHeader();
+            RefreshMessages();
+            UpdateComposerState();
+            UpdateEmptyHint();
+            left = true;
+            var messenger = _messenger;
+            if (messenger is not null)
+            {
+                try { await messenger.SendPendingGroupLeavesAsync(); }
+                catch { /* The notice stays in your folder and is sent later. */ }
+            }
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+        if (left) StatusText.Text = $"You left {group.Name}.";
+    }
+
+    private async void NewGroupButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store is null || _vault is null) return;
+        var contacts = _store.Contacts
+            .Where(c => !c.GroupOnly)
+            .OrderBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+        if (contacts.Count == 0)
+        {
+            MessageBox.Show("Add a contact first. Then you can make a group.", "Kestrel",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var win = new NewGroupWindow(contacts) { Owner = this };
+        if (win.ShowDialog() != true) return;
+
+        Group? group = null;
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null) return;
+            try
+            {
+                group = Group.Create(_store, win.ResultName, win.ResultMembers, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
+            catch (ArgumentException ex)
+            {
+                MessageBox.Show(ex.Message, "Kestrel", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            SaveStore();
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+
+        var item = new GroupItem { Group = group };
+        _groups.Add(item);
+        UpdateGroupsHeader();
+        SelectGroup(item);
+
+        var invited = group.Members.Count - 1;
+        var messenger = _messenger;
+        if (messenger is null)
+        {
+            StatusText.Text = "Group created. Kestrel will send the invites when it connects.";
+            return;
+        }
+        StatusText.Text = "Group created. Sending invites…";
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null || _messenger is null) return;
+            await messenger.SendPendingGroupInvitesAsync();
+            if (MainPanel.Visibility != Visibility.Visible) return;
+            var pending = group.PendingInvites.Count;
+            if (pending == 0)
+            {
+                StatusText.Text = invited == 1
+                    ? "Group created. Invite sent to 1 contact."
+                    : $"Group created. Invites sent to {invited} contacts.";
+            }
+            else if (pending == invited)
+            {
+                StatusText.Text = "Group created. Kestrel will send the invites when it can.";
+            }
+            else
+            {
+                StatusText.Text = "Group created. Some invites were sent. Kestrel will send the others later.";
+            }
+        }
+        catch
+        {
+            if (MainPanel.Visibility == Visibility.Visible)
+                StatusText.Text = "Group created. Kestrel will send the invites when it can.";
+        }
+        finally
+        {
+            _netLock.Release();
+        }
     }
 
     private async Task SendContactRequestAsync(Contact contact)
@@ -898,6 +1669,7 @@ public partial class MainWindow : Window
         {
             if (_store is null || _messenger is null) return;
             var sent = await messenger.SendContactRequestAsync(contact);
+            await messenger.SendPendingProfilesAsync();
             if (MainPanel.Visibility == Visibility.Visible)
             {
                 if (sent)
@@ -956,6 +1728,8 @@ public partial class MainWindow : Window
     {
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
+        _presenceTimer?.Stop();
+        ClearPresence();
     }
 
     private void NewUserButton_Click(object sender, RoutedEventArgs e)
@@ -976,13 +1750,35 @@ public partial class MainWindow : Window
     {
         StopSession();
         StopTor();
-        _contacts.Clear();
+        _syncingSelection = true;
+        try
+        {
+            _contacts.Clear();
+            _groups.Clear();
+            _invites.Clear();
+            _selected = null;
+            _selectedGroup = null;
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
         _messages.Clear();
         MessagesList.ItemsSource = null;
         ContactsList.ItemsSource = null;
         ContactsList.ItemsSource = _contacts;
+        GroupsList.ItemsSource = null;
+        GroupsList.ItemsSource = _groups;
+        InvitesList.ItemsSource = null;
+        InvitesList.ItemsSource = _invites;
+        UpdateGroupsHeader();
+        RefreshGroupHeader();
         HeaderName.Text = "";
         HeaderId.Text = "";
+        HeaderAvatarBrush.ImageSource = null;
+        HeaderAvatarImage.Visibility = Visibility.Collapsed;
+        HeaderAvatarPlaceholder.Visibility = Visibility.Visible;
+        HeaderAvatarInitial.Text = "";
         InputBox.Text = "";
         _selected = null;
         UpdateComposerState();
