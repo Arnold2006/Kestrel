@@ -31,7 +31,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.12-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.13-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
@@ -39,7 +39,7 @@ touches the data folder or `kestrel.vault`.
 
 ## Install
 
-1. Run `Kestrel-0.9.12-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.13-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -70,6 +70,15 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   (key) and click **Login**.
 - Click **Create new user** to make a new Kestrel user. Write a username,
   a passphrase (8+ characters) and repeat the passphrase.
+- After login, the status bar shows when Kestrel downloads waiting messages
+  and files. It first shows **Connected. Checking for new messages and
+  files…**, then **Downloading messages and files…**. While it receives a
+  file chunk it shows the type, name and chunk count, for example
+  **Downloading video: clip.mp4 (3/20)**. If more parts are still on the
+  way, it shows **waiting for more parts**. At the end it shows how many
+  messages and files were downloaded, or that there were none. Kestrel
+  receives up to 8 packets per request and asks for the next batch while
+  more may be waiting.
 - The app does not show a list of users. The username you type finds
   the folder `<base>\<username>`.
 - Usernames are not case sensitive. Use only letters, numbers, spaces,
@@ -261,6 +270,8 @@ The app needs an internet connection.
   Delete asks first, then removes the message from the chat and deletes the
   sealed `.kmedia` file from your user folder. The other person keeps
   their own copy.
+- About: click **About** in the top bar to see the Kestrel version number.
+  The login and create-user screens also have an **About Kestrel** button.
 - Gallery: click **Gallery** in the top bar to see all sealed media files in
   your user folder, including files that no chat message uses. Each row shows
   the file name, type, size, date and where it is used (chat, group or profile
@@ -329,7 +340,9 @@ The app needs an internet connection.
 - Media: the encrypted media file is sealed in the user media folder;
   images, videos, ZIP and RAR files are sent in chunks below the relay packet limit,
   the receiver gets the same bytes, the vault keeps only message
-  details, and bad media input is rejected. Split parts with 3-digit numbers
+  details, and bad media input is rejected. Receive progress reports each
+  incoming media chunk with the file name, kind and chunk count. A full
+  batch of 8 packets is marked so Kestrel can fetch the next batch. Split parts with 3-digit numbers
   001 to 999 (`name.zip.001`, `name.rar.002`, `name.7z.001`, `name.001`) are
   accepted. `.zip.NNN` and `.rar.NNN` parts keep their archive type. Other
   parts are plain files. Part numbers `.000`, 1-digit or 4-digit numbers are

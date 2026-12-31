@@ -252,6 +252,36 @@ public class MediaMessengerTests
     }
 
     [Fact]
+    public async Task ReceiveReportsMediaChunkProgress()
+    {
+        using var relay = new FakeRelay { FetchBatchSize = Messenger.MaxPacketsPerFetch };
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var image = MakeFile(2 * MediaLimits.ChunkBytes + 100, "SECRET_PROGRESS_MARKER");
+        await alice.Messenger.SendMediaAsync(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+
+        var progress = new List<ReceiveProgress>();
+        var got = await bob.Messenger.ReceiveAsync(progress: progress.Add);
+        var received = Assert.Single(got.Messages);
+        Assert.Equal(image, bob.Media.Read(received.Message.MediaId));
+        Assert.Equal(1, got.FilesCompleted);
+        Assert.Equal(0, got.PendingFiles);
+        Assert.Equal(3, got.PacketsReceived);
+        Assert.False(got.BatchFull);
+        Assert.Contains(progress, p => p.Phase == ReceivePhase.Processing &&
+            p.FileName == "photo.jpg" && p.FileKind == "image" &&
+            p.FileChunk == 1 && p.FileChunksTotal == 3 && !p.FileFinished);
+        Assert.Contains(progress, p => p.Phase == ReceivePhase.Processing &&
+            p.FileName == "photo.jpg" && p.FileChunk == 3 && p.FileChunksTotal == 3 && p.FileFinished);
+        Assert.Equal(1, progress[^1].FilesCompleted);
+    }
+
+    [Fact]
     public async Task VideoIsSentAndReceived()
     {
         using var relay = new FakeRelay();
@@ -479,6 +509,7 @@ public class MediaMessengerTests
         // The receiver drains the mailbox. The same chunk can then be sent again.
         var first = await bob.Messenger.ReceiveAsync();
         Assert.Empty(first.Messages);
+        Assert.Equal(1, first.PendingFiles);
         await alice.Messenger.SendNextMediaChunkAsync(transfer);
         var done = await alice.Messenger.SendNextMediaChunkAsync(transfer);
         Assert.NotNull(done);
@@ -486,6 +517,7 @@ public class MediaMessengerTests
 
         var second = await bob.Messenger.ReceiveAsync();
         var received = Assert.Single(second.Messages);
+        Assert.Equal(0, second.PendingFiles);
         Assert.Equal(image, bob.Media.Read(received.Message.MediaId));
     }
 

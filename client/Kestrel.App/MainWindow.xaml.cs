@@ -175,9 +175,16 @@ public partial class MainWindow : Window
     private Contact? _selected;
     private Group? _selectedGroup;
     private bool _syncingSelection;
+    private static readonly TimeSpan NormalReceiveInterval = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan DownloadReceiveInterval = TimeSpan.FromMilliseconds(500);
     private DispatcherTimer? _receiveTimer;
     private DispatcherTimer? _heartbeatTimer;
     private DispatcherTimer? _presenceTimer;
+    private bool _loginDownloadActive;
+    private int _loginDownloadMessages;
+    private int _loginDownloadFiles;
+    private bool _showingDownloadStatus;
+    private string _currentFileProgress = "";
     private readonly SemaphoreSlim _presenceLock = new(1, 1);
     private readonly Random _rng = new();
     private readonly SemaphoreSlim _netLock = new(1, 1);
@@ -488,17 +495,23 @@ public partial class MainWindow : Window
             StatusText.Text = "Cannot connect to the server. Check the server address in Settings.";
             return;
         }
-        StartTimers();
         var messenger = _messenger!;
         try
         {
             await messenger.EnsureMailboxAsync();
-            StatusText.Text = "Connected. You can send and receive messages.";
         }
         catch (Exception ex)
         {
             StatusText.Text = "Cannot reach the server now. Kestrel will try again. (" + ex.Message + ")";
+            StartTimers();
+            await Task.Run(() => ReceiveTick());
+            return;
         }
+        StartTimers();
+        ResetDownloadTracking();
+        _loginDownloadActive = true;
+        _showingDownloadStatus = true;
+        StatusText.Text = "Connected. Checking for new messages and files…";
         await Task.Run(() => ReceiveTick());
     }
 
@@ -533,7 +546,7 @@ public partial class MainWindow : Window
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
 
-        _receiveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        _receiveTimer = new DispatcherTimer { Interval = NormalReceiveInterval };
         _receiveTimer.Tick += async (_, _) => await Task.Run(ReceiveTick);
         _receiveTimer.Start();
 
@@ -549,8 +562,18 @@ public partial class MainWindow : Window
         _ = RefreshPresenceAsync();
     }
 
+    private void ResetDownloadTracking()
+    {
+        _loginDownloadActive = false;
+        _loginDownloadMessages = 0;
+        _loginDownloadFiles = 0;
+        _showingDownloadStatus = false;
+        _currentFileProgress = "";
+    }
+
     private void StopSession()
     {
+        ResetDownloadTracking();
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
         _presenceTimer?.Stop();
@@ -566,6 +589,66 @@ public partial class MainWindow : Window
         _store = null;
     }
 
+    /// <summary>Show download steps from the worker thread on the status bar.</summary>
+    private void OnReceiveProgress(Messenger messenger, ReceiveProgress progress)
+    {
+        _ = Dispatcher.InvokeAsync(() => ShowReceiveProgress(messenger, progress));
+    }
+
+    private void ShowReceiveProgress(Messenger messenger, ReceiveProgress progress)
+    {
+        if (_closing || _store is null || !ReferenceEquals(_messenger, messenger) ||
+            MainPanel.Visibility != Visibility.Visible) return;
+        if (progress.Phase == ReceivePhase.Fetching)
+        {
+            _currentFileProgress = "";
+            if (_loginDownloadActive)
+            {
+                StatusText.Text = "Downloading messages and files…";
+                _showingDownloadStatus = true;
+            }
+            return;
+        }
+        if (progress.FileChunk > 0)
+        {
+            var kind = KindLower(progress.FileKind);
+            _currentFileProgress = progress.FileFinished
+                ? $"Downloaded {kind}: {progress.FileName}."
+                : $"Downloading {kind}: {progress.FileName} ({progress.FileChunk}/{progress.FileChunksTotal})";
+            StatusText.Text = _currentFileProgress;
+            _showingDownloadStatus = true;
+        }
+        else if (_loginDownloadActive && progress.BatchCount > 0)
+        {
+            StatusText.Text = $"Downloading messages and files… {progress.Processed}/{progress.BatchCount}";
+            _showingDownloadStatus = true;
+        }
+    }
+
+    private static string MessageCountText(int count) => count == 1 ? "1 message" : $"{count} messages";
+    private static string FileCountText(int count) => count == 1 ? "1 file" : $"{count} files";
+
+    private static string DownloadedCountText(int messages, int files) =>
+        MessageCountText(messages) + (files > 0 ? " including " + FileCountText(files) : "");
+
+    private static string LoginDownloadSummary(int messages, int files) =>
+        messages == 0 && files == 0
+            ? "Connected. No new messages or files. You can send and receive messages."
+            : "Connected. Downloaded " + DownloadedCountText(messages, files) + ". You can send and receive messages.";
+
+    private static string FileWaitText(string current) =>
+        current.StartsWith("Downloading ", StringComparison.Ordinal)
+            ? current + "… waiting for more parts."
+            : "Downloading files… waiting for more parts.";
+
+    private string BatchDownloadStatus()
+    {
+        if (_loginDownloadActive && (_loginDownloadMessages > 0 || _loginDownloadFiles > 0))
+            return "Downloading messages and files… " + DownloadedCountText(_loginDownloadMessages, _loginDownloadFiles) + " so far.";
+        if (_currentFileProgress.Length > 0) return _currentFileProgress;
+        return "Downloading messages and files…";
+    }
+
     private async Task ReceiveTick()
     {
         var messenger = _messenger;
@@ -577,7 +660,7 @@ public partial class MainWindow : Window
             string? error = null;
             try
             {
-                got = await messenger.ReceiveAsync();
+                got = await messenger.ReceiveAsync(progress: p => OnReceiveProgress(messenger, p));
             }
             catch (Exception ex)
             {
@@ -591,9 +674,11 @@ public partial class MainWindow : Window
             var sentGroupLeaves = await messenger.SendPendingGroupLeavesAsync();
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_store is null) return;
+                if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
                 if (error is not null)
                 {
+                    ResetDownloadTracking();
+                    if (_receiveTimer is not null) _receiveTimer.Interval = NormalReceiveInterval;
                     if (MainPanel.Visibility == Visibility.Visible)
                         StatusText.Text = "Cannot reach the server: " + error;
                     return;
@@ -648,52 +733,74 @@ public partial class MainWindow : Window
                     if (firstAdded is not null) ContactsList.SelectedItem = firstAdded;
                 }
                 UpdateEmptyHint();
-                if (got.Messages.Count > 0 || got.GroupMessages.Count > 0)
+                var newMessages = got.Messages.Count + got.GroupMessages.Count;
+                if (newMessages > 0) RefreshMessages();
+                if (_receiveTimer is not null)
+                    _receiveTimer.Interval = got.BatchFull ? DownloadReceiveInterval : NormalReceiveInterval;
+                string? eventNotice = null;
+                if (newMessages > 0) eventNotice = "New message received.";
+                else if (addedInviteNames.Count == 1) eventNotice = $"New group invite: {addedInviteNames[0]}. Choose Accept or Decline.";
+                else if (addedInviteNames.Count > 1) eventNotice = "New group invites. Choose Accept or Decline.";
+                else if (removedInvites > 0) eventNotice = removedInvites == 1 ? "A group invite was canceled." : "Group invites were canceled.";
+                else if (addedNames.Count == 1) eventNotice = $"New contact added: {addedNames[0]}.";
+                else if (addedNames.Count > 1) eventNotice = "New contacts added.";
+                else if (sentRequests > 0) eventNotice = sentRequests == 1 ? "Your invite was sent to a new contact." : "Your invite was sent to new contacts.";
+                else if (sentProfiles > 0) eventNotice = "Your profile was sent to your contacts.";
+                else if (sentGroupInvites > 0) eventNotice = sentGroupInvites == 1 ? "A group invite was sent." : "Group invites were sent.";
+                else if (sentGroupLeaves > 0) eventNotice = sentGroupLeaves == 1 ? "Group leave notice sent." : "Group leave notices sent.";
+
+                if (_loginDownloadActive)
                 {
-                    RefreshMessages();
-                    StatusText.Text = "New message received.";
+                    _loginDownloadMessages += newMessages;
+                    _loginDownloadFiles += got.FilesCompleted;
+                    if (got.BatchFull)
+                    {
+                        StatusText.Text = BatchDownloadStatus();
+                        _showingDownloadStatus = true;
+                    }
+                    else
+                    {
+                        var messages = _loginDownloadMessages;
+                        var files = _loginDownloadFiles;
+                        _loginDownloadActive = false;
+                        _loginDownloadMessages = 0;
+                        _loginDownloadFiles = 0;
+                        if (got.PendingFiles > 0)
+                        {
+                            StatusText.Text = (messages > 0 || files > 0
+                                ? "Connected. Downloaded " + DownloadedCountText(messages, files) + ". "
+                                : "Connected. ") + FileWaitText(_currentFileProgress);
+                            _showingDownloadStatus = true;
+                        }
+                        else
+                        {
+                            _showingDownloadStatus = false;
+                            StatusText.Text = messages == 0 && files == 0 && eventNotice is not null
+                                ? eventNotice
+                                : LoginDownloadSummary(messages, files);
+                        }
+                    }
                 }
-                else if (addedInviteNames.Count == 1)
+                else if (got.BatchFull)
                 {
-                    StatusText.Text = $"New group invite: {addedInviteNames[0]}. Choose Accept or Decline.";
+                    StatusText.Text = BatchDownloadStatus();
+                    _showingDownloadStatus = true;
                 }
-                else if (addedInviteNames.Count > 1)
+                else if (got.PendingFiles > 0)
                 {
-                    StatusText.Text = "New group invites. Choose Accept or Decline.";
+                    StatusText.Text = (newMessages > 0 ? "New message received. " : "Connected. ") +
+                                      FileWaitText(_currentFileProgress);
+                    _showingDownloadStatus = true;
                 }
-                else if (removedInvites > 0)
+                else if (eventNotice is not null)
                 {
-                    StatusText.Text = removedInvites == 1 ? "A group invite was canceled." : "Group invites were canceled.";
+                    StatusText.Text = eventNotice;
+                    _showingDownloadStatus = false;
                 }
-                else if (addedNames.Count == 1)
+                else if (_showingDownloadStatus)
                 {
-                    StatusText.Text = $"New contact added: {addedNames[0]}.";
-                }
-                else if (addedNames.Count > 1)
-                {
-                    StatusText.Text = "New contacts added.";
-                }
-                else if (sentRequests > 0)
-                {
-                    StatusText.Text = sentRequests == 1
-                        ? "Your invite was sent to a new contact."
-                        : "Your invite was sent to new contacts.";
-                }
-                else if (sentProfiles > 0)
-                {
-                    StatusText.Text = "Your profile was sent to your contacts.";
-                }
-                else if (sentGroupInvites > 0)
-                {
-                    StatusText.Text = sentGroupInvites == 1
-                        ? "A group invite was sent."
-                        : "Group invites were sent.";
-                }
-                else if (sentGroupLeaves > 0)
-                {
-                    StatusText.Text = sentGroupLeaves == 1
-                        ? "Group leave notice sent."
-                        : "Group leave notices sent.";
+                    StatusText.Text = "Connected. You can send and receive messages.";
+                    _showingDownloadStatus = false;
                 }
                 if (firstAdded is not null) _ = RefreshPresenceAsync();
             });
@@ -1838,8 +1945,15 @@ public partial class MainWindow : Window
         await OpenSettingsAsync();
     }
 
+    private void AboutButton_Click(object sender, RoutedEventArgs e)
+    {
+        var win = new AboutWindow { Owner = this };
+        win.ShowDialog();
+    }
+
     private void StopTimersOnly()
     {
+        ResetDownloadTracking();
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
         _presenceTimer?.Stop();

@@ -765,6 +765,41 @@ public class MessengerTests
     }
 
     [Fact]
+    public async Task ReceiveReportsProgressAndFullBatches()
+    {
+        using var relay = new FakeRelay { FetchBatchSize = Messenger.MaxPacketsPerFetch };
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = NewMessenger(aliceStore, aliceVault, aliceRelay);
+        var bob = NewMessenger(bobStore, bobVault, bobRelay);
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+        var bobInAlice = AddContact(aliceStore, Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode()), "Bob");
+        AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+
+        for (var i = 0; i < 10; i++) await alice.SendTextAsync(bobInAlice, "msg " + i);
+
+        var progress = new List<ReceiveProgress>();
+        var first = await bob.ReceiveAsync(progress: progress.Add);
+        Assert.Equal(8, first.PacketsReceived);
+        Assert.Equal(8, first.PacketsProcessed);
+        Assert.True(first.BatchFull);
+        Assert.Equal(8, first.Messages.Count);
+        Assert.Equal(ReceivePhase.Fetching, progress[0].Phase);
+        Assert.Contains(progress, p => p.Phase == ReceivePhase.Processing &&
+            p.BatchCount == 8 && p.Processed == 8 && p.Messages == 8);
+
+        var second = await bob.ReceiveAsync();
+        Assert.Equal(2, second.PacketsReceived);
+        Assert.False(second.BatchFull);
+        Assert.Equal(2, second.Messages.Count);
+        Assert.Equal("msg 0", first.Messages[0].Message.Text);
+        Assert.Equal("msg 9", second.Messages[1].Message.Text);
+    }
+
+    [Fact]
     public async Task HeartbeatMakesOwnerOnline()
     {
         using var relay = new FakeRelay();

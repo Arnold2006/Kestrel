@@ -4,6 +4,26 @@ using Kestrel.Core.Storage;
 
 namespace Kestrel.Core;
 
+/// <summary>Step of one receive call: fetching packets from the server, or processing them.</summary>
+public enum ReceivePhase
+{
+    Fetching,
+    Processing,
+}
+
+/// <summary>Progress of one receive call. Processing reports the current packet and media chunk.</summary>
+public sealed record ReceiveProgress(
+    ReceivePhase Phase,
+    int BatchCount = 0,
+    int Processed = 0,
+    int Messages = 0,
+    int FilesCompleted = 0,
+    string FileName = "",
+    string FileKind = "",
+    int FileChunk = 0,
+    int FileChunksTotal = 0,
+    bool FileFinished = false);
+
 /// <summary>Result of one receive call: new messages, contacts, group invites and group changes.</summary>
 public sealed class ReceiveResult
 {
@@ -14,6 +34,13 @@ public sealed class ReceiveResult
     public List<string> RemovedInviteGroupIds { get; } = new();
     public List<Group> ChangedGroups { get; } = new();
     public List<(Group Group, ChatMessage Message)> GroupMessages { get; } = new();
+    public int PacketsReceived { get; internal set; }
+    public int PacketsProcessed { get; internal set; }
+    public int FilesCompleted { get; internal set; }
+    /// <summary>Number of media files that have some chunks but are not complete yet.</summary>
+    public int PendingFiles { get; internal set; }
+    /// <summary>True when the batch reached the server fetch limit. More packets may be waiting.</summary>
+    public bool BatchFull { get; internal set; }
 }
 
 /// <summary>Result of one group text send: how many members got it.</summary>
@@ -54,6 +81,8 @@ public sealed class Messenger
 {
     private const string ContactRequestType = "contact_request";
     private const int MaxExtraRatchets = 4;
+    /// <summary>The server returns at most 8 packets in one fetch.</summary>
+    public const int MaxPacketsPerFetch = 8;
     private static readonly TimeSpan PendingMediaTimeout = TimeSpan.FromHours(6);
     private readonly StoreData _store;
     private readonly RelayClient _relay;
@@ -77,6 +106,21 @@ public sealed class Messenger
         public List<GroupInvite> ChangedGroupInvites { get; } = new();
         public List<string> RemovedInviteGroupIds { get; } = new();
         public List<Group> ChangedGroups { get; } = new();
+        public string FileName { get; set; } = "";
+        public string FileKind { get; set; } = "";
+        public int FileChunk { get; set; }
+        public int FileChunksTotal { get; set; }
+        public bool FileFinished { get; set; }
+        public int FilesCompleted { get; set; }
+
+        public void ResetFileProgress()
+        {
+            FileName = "";
+            FileKind = "";
+            FileChunk = 0;
+            FileChunksTotal = 0;
+            FileFinished = false;
+        }
     }
 
     private sealed class PendingMedia
@@ -817,18 +861,24 @@ public sealed class Messenger
         contact.Ratchet = next;
     }
 
-    /// <summary>Fetch all waiting packets and decrypt them. Returns new messages and contacts.</summary>
-    public async Task<ReceiveResult> ReceiveAsync(CancellationToken ct = default)
+    /// <summary>Fetch up to one batch of waiting packets and decrypt them. Returns new messages and contacts.
+    /// The optional progress callback runs on the calling thread for each step.</summary>
+    public async Task<ReceiveResult> ReceiveAsync(CancellationToken ct = default, Action<ReceiveProgress>? progress = null)
     {
         var result = new ReceiveResult();
+        progress?.Invoke(new ReceiveProgress(ReceivePhase.Fetching));
         var packets = await _relay.FetchAsync(Account.MailboxId, Account.ReadKey, ct).ConfigureAwait(false);
         PrunePendingMedia();
+        result.PacketsReceived = packets.Count;
+        result.BatchFull = packets.Count >= MaxPacketsPerFetch;
         if (packets.Count == 0) return result;
 
         var state = new ReceiveState();
         bool modified = false;
-        foreach (var raw in packets)
+        for (var i = 0; i < packets.Count; i++)
         {
+            var raw = packets[i];
+            state.ResetFileProgress();
             try
             {
                 var parsed = Protocol.Parse(raw);
@@ -841,7 +891,21 @@ public sealed class Messenger
             {
                 // A damaged or hostile packet is dropped. Other packets still work.
             }
+            result.PacketsProcessed = i + 1;
+            progress?.Invoke(new ReceiveProgress(
+                ReceivePhase.Processing,
+                BatchCount: packets.Count,
+                Processed: i + 1,
+                Messages: state.NewPackets.Count + state.NewGroupMessages.Count,
+                FilesCompleted: state.FilesCompleted,
+                FileName: state.FileName,
+                FileKind: state.FileKind,
+                FileChunk: state.FileChunk,
+                FileChunksTotal: state.FileChunksTotal,
+                FileFinished: state.FileFinished));
         }
+        result.FilesCompleted = state.FilesCompleted;
+        result.PendingFiles = _pendingMedia.Count;
 
         if (modified)
         {
@@ -1063,7 +1127,7 @@ public sealed class Messenger
         }
         if (envelope.Type == "media_chunk")
         {
-            HandleMediaChunkCore(contact, null, envelope, state.NewPackets, state.NewGroupMessages);
+            HandleMediaChunkCore(contact, null, envelope, state.NewPackets, state.NewGroupMessages, state);
             return;
         }
         if (envelope.Type == "group_invite")
@@ -1078,7 +1142,7 @@ public sealed class Messenger
         }
         if (envelope.Type == "group_media_chunk")
         {
-            HandleGroupMediaChunk(contact, envelope, state.NewPackets, state.NewGroupMessages);
+            HandleGroupMediaChunk(contact, envelope, state);
             return;
         }
         if (envelope.Type == "group_leave")
@@ -1263,16 +1327,15 @@ public sealed class Messenger
         }));
     }
 
-    private void HandleGroupMediaChunk(Contact contact, ChatEnvelope env,
-        List<(Contact, ChatMessage)> output, List<(Group, ChatMessage)> groupOutput)
+    private void HandleGroupMediaChunk(Contact contact, ChatEnvelope env, ReceiveState state)
     {
         var group = FindGroup(env.GroupId);
         if (group is null || !group.HasMember(contact.UserId)) return;
-        HandleMediaChunkCore(contact, group, env, output, groupOutput);
+        HandleMediaChunkCore(contact, group, env, state.NewPackets, state.NewGroupMessages, state);
     }
 
     private void HandleMediaChunkCore(Contact contact, Group? group, ChatEnvelope env,
-        List<(Contact, ChatMessage)> output, List<(Group, ChatMessage)> groupOutput)
+        List<(Contact, ChatMessage)> output, List<(Group, ChatMessage)> groupOutput, ReceiveState state)
     {
         if (_media is null)
             throw new FormatException("Media storage is not ready.");
@@ -1327,8 +1390,12 @@ public sealed class Messenger
         }
 
         pending.LastActivity = _now();
-        if (pending.Chunks.ContainsKey(env.Index)) return; // duplicate chunk
-        pending.Chunks[env.Index] = data;
+        if (!pending.Chunks.ContainsKey(env.Index)) pending.Chunks[env.Index] = data;
+        state.FileName = pending.FileName;
+        state.FileKind = pending.Kind;
+        state.FileChunk = pending.Chunks.Count;
+        state.FileChunksTotal = pending.Total;
+        state.FileFinished = false;
         if (pending.Chunks.Count < pending.Total) return;
 
         var all = new byte[pending.Size];
@@ -1350,6 +1417,8 @@ public sealed class Messenger
         {
             return; // The media file could not be saved. Drop the message.
         }
+        state.FileFinished = true;
+        state.FilesCompleted++;
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var message = new ChatMessage

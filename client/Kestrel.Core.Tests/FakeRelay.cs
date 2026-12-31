@@ -24,6 +24,8 @@ public sealed class FakeRelay : IDisposable
     private readonly CancellationTokenSource _cts = new();
     public int MaxPacketBytes = 1048576;
     public int MaxMessagesPerMailbox = 0;
+    /// <summary>When positive, a fetch returns this many messages at most, like the real server.</summary>
+    public int FetchBatchSize = 0;
     public List<byte[]> Deposited = new();
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -162,10 +164,14 @@ public sealed class FakeRelay : IDisposable
             {
                 if (readKey is null || Hash(readKey) != box.ReadKeyHash)
                     return (401, Json(new { error = "bad read key" }), "application/json");
-                var messages = box.Messages
+                var batch = FetchBatchSize > 0
+                    ? box.Messages.Take(FetchBatchSize).ToList()
+                    : box.Messages.ToList();
+                if (FetchBatchSize > 0) box.Messages.RemoveRange(0, batch.Count);
+                else box.Messages.Clear();
+                var messages = batch
                     .Select(m => new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), data = Convert.ToBase64String(m) })
                     .ToList();
-                box.Messages.Clear();
                 return (200, Json(new { messages }), "application/json");
             }
 
