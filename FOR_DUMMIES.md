@@ -7,12 +7,23 @@ Think of the server as a post office with lockers. Your app writes a message
 and seals it. The server puts the sealed packet in the other person's locker.
 The other app takes it and opens it. The server has no key to open it.
 
+**In short: the server never learns who you are in real life, where you are,
+or the keys that protect your messages and files.** It never gets your real
+name, email address, phone number or IP address. It never gets your
+passphrase, private keys, vault key, message keys or file keys. **Your Kestrel
+app encrypts every message and file on your PC before it leaves, and decrypts
+every incoming message and file on your PC. No server or other machine does
+this for you.** The only secret key the server sees is the mailbox read key,
+during requests. It stores only a hash of that key, and the key cannot open a
+message or file. For your messages and files, the server holds only sealed
+bytes that it cannot open.
+
 ## The two parts
 
 - The **Kestrel app** runs on your Windows PC. It keeps your keys, vault,
-  contacts and messages. It encrypts and decrypts everything.
+  contacts and messages. It encrypts and decrypts everything on your PC.
 - **Kestral Server** runs on a Debian server. It stores sealed packets in
-  mailboxes for users who are offline.
+  mailboxes for users who are offline. It cannot open them.
 
 ## First, the app starts Tor
 
@@ -59,6 +70,7 @@ passphrase goes through Argon2id, a slow hash that makes guessing hard, with
 a random salt. HKDF-SHA256 derives the vault key from that result. The vault
 is locked with XChaCha20-Poly1305, which encrypts the data and detects any
 change. The server never gets your passphrase, vault key or private keys.
+**Those secret keys stay on your PC. They never go to the server.**
 
 ## The server mailbox
 
@@ -132,27 +144,44 @@ Group messages and files are encrypted separately for every other member
 through the normal one-to-one session. Each member's mailbox gets its own
 sealed packet.
 
-## What stays private, and what the server can see
+## What the server never knows, and what it can still see
 
-- **Message text and file bytes:** only the people in the chat can read them.
-  The server sees encrypted bytes.
+- **Who you are:** the server never learns your real name, email address or
+  phone number. Kestrel has no online sign-up. Setup asks for a username and
+  passphrase. The username names your folder on your PC and shows as your
+  display name in your invite code. The server never sees it. The server sees
+  random mailbox IDs. In the first packet of a new chat it also sees the
+  sender's public user ID, a random-looking value. It can link that user ID to
+  a mailbox, but the value does not say who the person is in real life.
+- **Where you are:** the server never sees your IP address or your network.
+  Tor hides your IP address, and connections reach the server through the
+  onion service. Your app does not learn the server's real IP address either.
+- **Your secret keys:** the server never gets your passphrase, vault key,
+  private keys, or the keys that encrypt messages and files. Those keys are
+  made on your PC and stay there.
+- **Your mailbox read key:** the app sends this key in create, fetch and
+  heartbeat requests, so the server sees it while it handles each request.
+  The server stores only a SHA-256 hash of it, not the key itself. This key
+  only lets the owner fetch and delete packets. It cannot decrypt a message or
+  a file.
+- **Messages and files:** every message and file is encrypted on your PC by
+  the Kestrel app before it leaves, and decrypted on your PC by the Kestrel
+  app after it arrives. **Encryption and decryption happen only on the PCs of
+  the people in the chat, inside Kestrel, and nowhere else.** The server sees
+  only sealed bytes for your messages and files, and it has no key to open
+  them.
 - **Your vault:** only you can open it with your passphrase. The server never
   gets it.
-- **IP addresses:** Tor hides your IP from the server, and the onion service
-  hides the server's IP from your app.
-- **The server can still see metadata.** It sees which mailbox IDs are
-  active, packet count and sizes, when packets arrive, when they are fetched,
-  and heartbeat or online times. Padding hides small length differences, but
-  text packets are small and file chunks are large.
-- **The server sees your read key during create, fetch and heartbeat
-  requests.** It stores only the hash. The read key is not a message key, so
-  it cannot decrypt packets.
-- **Packet headers are not encrypted.** The first packet of a new chat shows
+- **What the server can still see:** which mailbox IDs are active, packet
+  count and sizes, when packets arrive, when they are fetched, and heartbeat
+  or online times. Padding hides small length differences, but text packets
+  are small and file chunks are large.
+- **Packet headers are not encrypted:** the first packet of a new chat shows
   the packet type, the sender's public user ID, an ephemeral public key and
   prekey numbers. Later packets show a ratchet header with a public key and
   counters. A curious server operator can link a public user ID to a mailbox
-  but cannot read the message. A modified server could keep copies of
-  packets or log metadata. It still cannot decrypt them.
+  but cannot read the message. A modified server could keep copies of packets
+  or log metadata. It still cannot decrypt them.
 - **Your invite code:** anyone who gets it knows your user ID and mailbox ID.
   They can check your online status and put packets in your mailbox. Share
   invite codes only with people you trust.
@@ -168,7 +197,9 @@ sealed packet.
 
 ## One-sentence summary
 
-Kestrel keeps the locks on your computer, uses Tor to hide where you connect
-from, and lets a blind server hold sealed packets in a mailbox until the other
-person logs in. The message stays secret; the fact that a mailbox got packets,
-and when, is still visible to the server.
+Kestrel encrypts and decrypts every message and file on your PC, inside the
+app, and nowhere else. The server never learns who you are in real life,
+where you are or the keys that protect your messages and files. It only holds
+sealed packets in a random mailbox until the other person logs in. The message
+stays secret; the fact that a mailbox got packets, and when, is still visible
+to the server.
