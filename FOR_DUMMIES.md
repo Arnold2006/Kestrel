@@ -1,0 +1,174 @@
+# Kestrel for Dummies
+
+Kestrel is a private chat app for Windows. It works with Kestral Server, a
+blind relay that stores sealed packets and cannot read them.
+
+Think of the server as a post office with lockers. Your app writes a message
+and seals it. The server puts the sealed packet in the other person's locker.
+The other app takes it and opens it. The server has no key to open it.
+
+## The two parts
+
+- The **Kestrel app** runs on your Windows PC. It keeps your keys, vault,
+  contacts and messages. It encrypts and decrypts everything.
+- **Kestral Server** runs on a Debian server. It stores sealed packets in
+  mailboxes for users who are offline.
+
+## First, the app starts Tor
+
+Tor is a network that hides your IP address. An IP address is the number that
+shows where a computer is on the internet.
+
+Kestrel includes its own `tor.exe`. It starts Tor when you unlock a user.
+The top bar shows a light: green means Tor is ready, gray means it is
+starting, and red means Tor is off. All server traffic goes through Tor.
+
+The server listens only on its own local address, `127.0.0.1:8422`. This is
+a loopback address: it accepts connections only from the same computer. Tor
+publishes the server as a v3 onion service. Its address ends in `.onion`.
+
+So the server does not see your real IP address, and your computer does not
+learn the server's real IP address.
+
+Use the `.onion` address, or an `https://` address for another server.
+Kestrel refuses a plain `http://` address that is not `.onion`, because a
+normal internet path could show your mailbox read key to a Tor exit node.
+Kestrel allows plain `http://` only for a local test address on the same
+computer.
+
+## Your account and keys
+
+When you create a user, the app makes three things on your computer:
+
+- An **Ed25519 identity key pair**. Ed25519 is a signing key type. The public
+  key is your user ID, shown as 64 hex characters. The private key stays in
+  your vault.
+- A random **mailbox ID**. This is the name of your locker on the server.
+- A random **mailbox read key**. Only this key can fetch and delete your
+  packets.
+
+Your invite code holds your user ID, mailbox ID, public prekeys and a
+signature. The signature covers the signed prekey and its ID, checked with
+your user ID. It does not cover the mailbox ID, one-time prekey or name. The
+code never holds your read key or private keys. Give one invite code to one
+contact. Anyone who has your invite code can add themselves to your contacts
+and can put packets in your mailbox.
+
+Your account is stored in `kestrel.vault` in your user folder. Your
+passphrase goes through Argon2id, a slow hash that makes guessing hard, with
+a random salt. HKDF-SHA256 derives the vault key from that result. The vault
+is locked with XChaCha20-Poly1305, which encrypts the data and detects any
+change. The server never gets your passphrase, vault key or private keys.
+
+## The server mailbox
+
+The server keeps one folder for each mailbox ID. It stores:
+
+- Sealed packets and the time they arrived.
+- A SHA-256 hash of your mailbox read key. It does not keep the raw key.
+- Your last heartbeat time.
+
+The server has no keys to decrypt packets. It does not store your message
+text, file bytes or contact names.
+
+How the app uses the mailbox:
+
+- **Create:** the app sends the mailbox ID and read key to the server. The
+  server stores only the hash of the read key.
+- **Deposit:** the app sends a sealed packet to another mailbox. This needs
+  no read key. Anyone who knows a mailbox ID can deposit a packet, but only
+  the owner can fetch or delete packets.
+- **Fetch:** the app sends the read key in a request header. The server
+  compares it with the stored hash and returns up to 8 packets. It removes
+  those packets from the mailbox.
+- **Heartbeat:** the app checks in about once a minute while unlocked. The
+  server records the time. A contact can ask the open status endpoint, a
+  server address that needs no key, whether a mailbox was online in the last
+  120 seconds and when it was last seen. The app asks this for each contact
+  every 15 seconds.
+
+By default, a mailbox holds up to 5 GB (5 GiB) and up to 10,000 packets.
+Both limits apply. Packets expire after 14 days.
+
+The 5 GB counts sealed packet bytes, not original file bytes. A 500 MB file
+uses about 700 MB of mailbox space, so 5 GB holds about seven 500 MB files.
+
+## Sending a message
+
+1. Your app writes a small text record. This is JSON, a simple text format.
+   It holds the message type, text and time. The app pads it to steps of 256
+   bytes so the server does not learn the exact length.
+2. The first message to a contact starts **X3DH**, a standard key agreement.
+   It mixes your identity key, the contact's signed prekey and a one-time
+   prekey using X25519 key exchange. X25519 is the math that combines keys.
+   Both apps get the same shared secret. Your app then starts a **Double
+   Ratchet**, which makes a new key for each packet.
+3. The app encrypts the packet with **XChaCha20-Poly1305**. This algorithm
+   encrypts the data and detects changes. It also checks the packet header,
+   so a changed header or changed bytes fails the check.
+4. The app sends the packet through Tor to the other person's mailbox.
+5. The other app fetches it with the read key, deletes it from the server and
+   decrypts it with the matching key.
+
+A replayed packet is rejected. Packets that arrive out of order can still
+work, up to a fixed limit. Each one-time prekey is used once and then
+replaced. Old prekeys are kept for a while so older invite codes still work.
+
+## Sending a file
+
+Images, videos, ZIP and RAR files are split into chunks of 600 KiB. Each
+chunk goes inside a normal sealed packet. The receiver joins the chunks and
+saves one sealed file, `.kmedia`, in the user media folder.
+
+The local file key comes from the account read key and the random media ID
+through HKDF-SHA256. HKDF-SHA256 derives one key from another. The file is
+locked with XChaCha20-Poly1305. The server sees the same kind of sealed
+packets as for text.
+
+A file can be up to 500 MB and uses up to 854 packets. If a mailbox is full,
+the sender waits and tries again after the receiver fetches.
+
+Group messages and files are encrypted separately for every other member
+through the normal one-to-one session. Each member's mailbox gets its own
+sealed packet.
+
+## What stays private, and what the server can see
+
+- **Message text and file bytes:** only the people in the chat can read them.
+  The server sees encrypted bytes.
+- **Your vault:** only you can open it with your passphrase. The server never
+  gets it.
+- **IP addresses:** Tor hides your IP from the server, and the onion service
+  hides the server's IP from your app.
+- **The server can still see metadata.** It sees which mailbox IDs are
+  active, packet count and sizes, when packets arrive, when they are fetched,
+  and heartbeat or online times. Padding hides small length differences, but
+  text packets are small and file chunks are large.
+- **The server sees your read key during create, fetch and heartbeat
+  requests.** It stores only the hash. The read key is not a message key, so
+  it cannot decrypt packets.
+- **Packet headers are not encrypted.** The first packet of a new chat shows
+  the packet type, the sender's public user ID, an ephemeral public key and
+  prekey numbers. Later packets show a ratchet header with a public key and
+  counters. A curious server operator can link a public user ID to a mailbox
+  but cannot read the message. A modified server could keep copies of
+  packets or log metadata. It still cannot decrypt them.
+- **Your invite code:** anyone who gets it knows your user ID and mailbox ID.
+  They can check your online status and put packets in your mailbox. Share
+  invite codes only with people you trust.
+
+## What encryption does not protect
+
+- If someone gets your passphrase or access to your unlocked computer, they
+  can open your vault.
+- A broken or malicious server can drop packets, delay them or keep copies.
+  It cannot read them, but it can stop delivery.
+- Tor hides IP addresses, not all patterns. If two mailboxes always talk at
+  the same time, an observer may notice the pattern.
+
+## One-sentence summary
+
+Kestrel keeps the locks on your computer, uses Tor to hide where you connect
+from, and lets a blind server hold sealed packets in a mailbox until the other
+person logs in. The message stays secret; the fact that a mailbox got packets,
+and when, is still visible to the server.
