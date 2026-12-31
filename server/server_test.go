@@ -315,7 +315,7 @@ func TestExpiry(t *testing.T) {
 	doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte("old"), nil)
 
 	// Force the message to look old.
-	dir := filepath.Join(store.dir, "mailboxes", id)
+	dir := filepath.Join(store.dir, id)
 	entries, _ := os.ReadDir(dir)
 	old := time.Now().Add(-time.Hour)
 	for _, e := range entries {
@@ -351,6 +351,44 @@ func TestLoadFiveGigabyteMailboxConfig(t *testing.T) {
 	if _, err := NewStore(cfg.DataDir, time.Duration(cfg.MessageTTLDays)*24*time.Hour,
 		cfg.MaxMessagesPerMailbox, cfg.MaxMailboxBytes); err != nil {
 		t.Fatalf("store with 5 GiB limits: %v", err)
+	}
+}
+
+func TestDefaultPaths(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.DataDir != "/kestrel/mailbox" {
+		t.Fatalf("default data_dir = %q, want /kestrel/mailbox", cfg.DataDir)
+	}
+	if defaultConfigPath != "/kestrel/server/kestral-server.conf" {
+		t.Fatalf("default config path = %q, want /kestrel/server/kestral-server.conf", defaultConfigPath)
+	}
+}
+
+func TestStoreUsesDataDirDirectly(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, time.Hour, 10, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := randHex64(t)
+	if err := store.CreateMailbox(id, sha256.Sum256([]byte("read-key"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, id, authFile)); err != nil {
+		t.Fatalf("mailbox is not directly under data_dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "mailboxes")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected nested mailboxes folder: %v", err)
+	}
+}
+
+func TestRejectsNestedMailboxLayout(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "mailboxes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(dir, time.Hour, 10, 1024); err == nil {
+		t.Fatal("old nested mailbox layout accepted")
 	}
 }
 

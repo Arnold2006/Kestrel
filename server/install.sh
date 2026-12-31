@@ -23,7 +23,7 @@
 #        ADMIN_SOURCE=          CIDR allowed to reach SSH, e.g. 203.0.113.7/32
 #                               (default: anywhere, rate limited)
 #        KESTRAL_PORT=8422      local loopback port Kestral Server listens on
-#        KESTRAL_BIN=/path/bin  install this Kestral Server binary to /opt/kestral/bin
+#        KESTRAL_BIN=/path/bin  install this Kestral Server binary to /kestrel/server
 #        DISABLE_IPV6=0         set to 1 to turn IPv6 off completely
 #        BLACKLIST_USB_STORAGE=1 set to 0 to keep USB storage working
 #        SKIP_UPGRADE=0         set to 1 to skip the first full upgrade
@@ -45,6 +45,17 @@ SKIP_UPGRADE="${SKIP_UPGRADE:-0}"
 export DEBIAN_FRONTEND=noninteractive
 APT="apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 KESTRAL_USER="kestral"
+KESTRAL_ROOT="/kestrel"
+KESTRAL_SERVER_DIR="${KESTRAL_ROOT}/server"
+KESTRAL_MAILBOX_DIR="${KESTRAL_ROOT}/mailbox"
+KESTRAL_CONF="${KESTRAL_SERVER_DIR}/kestral-server.conf"
+KESTRAL_BIN_DEST="${KESTRAL_SERVER_DIR}/kestral-server"
+KESTRAL_UNIT="${KESTRAL_SERVER_DIR}/kestral-server.service"
+KESTRAL_UNIT_LINK="/etc/systemd/system/kestral-server.service"
+OLD_KESTRAL_BIN="/opt/kestral/bin/kestral-server"
+OLD_KESTRAL_CONF="/etc/kestral/kestral-server.conf"
+OLD_KESTRAL_DATA="/var/lib/kestral/store"
+# Tor owns its onion keys and hostname, so these stay in Tor's system folder.
 ONION_DIR="/var/lib/tor/kestral"
 SSH_DROPIN="/etc/ssh/sshd_config.d/00-kestral.conf"
 TOR_START="# >>> Kestral Server onion service >>>"
@@ -474,72 +485,156 @@ fi
 
 # ----------------------------- Kestral Server app ----------------------------
 log "Creating Kestral Server user, folders and service"
-id "$KESTRAL_USER" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/kestral --shell /usr/sbin/nologin "$KESTRAL_USER"
-install -d -m 0700 -o "$KESTRAL_USER" -g "$KESTRAL_USER" /var/lib/kestral
-AVAIL_KB="$(df -Pk /var/lib/kestral 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+
+# Stop the service before moving mailboxes or changing the binary.
+if systemctl is-active --quiet kestral-server; then
+  systemctl stop kestral-server >/dev/null 2>&1 || die "Could not stop kestral-server before the folder change."
+fi
+
+if ! id "$KESTRAL_USER" >/dev/null 2>&1; then
+  useradd --system --no-create-home --home-dir "$KESTRAL_SERVER_DIR" --shell /usr/sbin/nologin "$KESTRAL_USER"
+else
+  usermod --home "$KESTRAL_SERVER_DIR" "$KESTRAL_USER" >/dev/null 2>&1 || true
+fi
+
+install -d -m 0755 -o root -g root "$KESTRAL_ROOT"
+install -d -m 0750 -o root -g "$KESTRAL_USER" "$KESTRAL_SERVER_DIR"
+install -d -m 0700 -o "$KESTRAL_USER" -g "$KESTRAL_USER" "$KESTRAL_MAILBOX_DIR"
+AVAIL_KB="$(df -Pk "$KESTRAL_MAILBOX_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
 case "$AVAIL_KB" in
   ''|*[!0-9]*) ;;
   *) if [ "$AVAIL_KB" -lt 5242880 ]; then
-       warn "Less than 5 GB is free for /var/lib/kestral. Full mailboxes can fill the disk."
+       warn "Less than 5 GB is free for ${KESTRAL_MAILBOX_DIR}. Full mailboxes can fill the disk."
      fi ;;
 esac
-install -d -m 0750 -o root -g "$KESTRAL_USER" /opt/kestral /opt/kestral/bin
-install -d -m 0750 -o root -g "$KESTRAL_USER" /etc/kestral
+
+# Keep a copy of the installer with the other server files.
+if [ -f "$0" ] && [ "$(readlink -f "$0")" != "${KESTRAL_SERVER_DIR}/install.sh" ]; then
+  install -m 0750 -o root -g root "$0" "${KESTRAL_SERVER_DIR}/install.sh"
+fi
+
+# Move mailbox folders from the old layout to /kestrel/mailbox.
+migrate_mailboxes() {
+  local src_root="$1"
+  [ -d "$src_root" ] || return 0
+  local src name dest moved=0
+  for src in "$src_root"/*; do
+    [ -e "$src" ] || continue
+    name="$(basename "$src")"
+    dest="${KESTRAL_MAILBOX_DIR}/${name}"
+    if [ -e "$dest" ]; then
+      die "Cannot move ${src}: ${dest} already exists. No data was overwritten."
+    fi
+    mv "$src" "$dest"
+    moved=$((moved + 1))
+  done
+  if [ "$moved" -gt 0 ]; then
+    log "Moved ${moved} mailbox folder(s) from ${src_root} to ${KESTRAL_MAILBOX_DIR}"
+  fi
+  rmdir "$src_root" 2>/dev/null || true
+}
+
+OLD_CONF_DATA_DIR=""
+if [ -f "$OLD_KESTRAL_CONF" ]; then
+  OLD_CONF_DATA_DIR="$(sed -nE 's/^[[:space:]]*data_dir[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$OLD_KESTRAL_CONF" | tail -n 1)"
+  OLD_CONF_DATA_DIR="${OLD_CONF_DATA_DIR:-$OLD_KESTRAL_DATA}"
+fi
+OLD_MAILBOX_SOURCE=""
+if [ -n "$OLD_CONF_DATA_DIR" ]; then
+  OLD_MAILBOX_SOURCE="${OLD_CONF_DATA_DIR%/}/mailboxes"
+elif [ -d "${OLD_KESTRAL_DATA}/mailboxes" ]; then
+  OLD_MAILBOX_SOURCE="${OLD_KESTRAL_DATA}/mailboxes"
+fi
+if [ -n "$OLD_MAILBOX_SOURCE" ] && [ "$OLD_MAILBOX_SOURCE" != "${KESTRAL_MAILBOX_DIR}/mailboxes" ]; then
+  migrate_mailboxes "$OLD_MAILBOX_SOURCE"
+fi
 
 HAVE_BIN=0
-KESTRAL_RESTART=0
 if [ -n "$KESTRAL_BIN" ] && [ -f "$KESTRAL_BIN" ]; then
-  install -m 0750 -o root -g "$KESTRAL_USER" "$KESTRAL_BIN" /opt/kestral/bin/kestral-server
+  install -m 0750 -o root -g "$KESTRAL_USER" "$KESTRAL_BIN" "$KESTRAL_BIN_DEST"
   HAVE_BIN=1
-  KESTRAL_RESTART=1
-elif [ -x /opt/kestral/bin/kestral-server ]; then
+elif [ -x "$KESTRAL_BIN_DEST" ]; then
+  HAVE_BIN=1
+elif [ -x "$OLD_KESTRAL_BIN" ]; then
+  install -m 0750 -o root -g "$KESTRAL_USER" "$OLD_KESTRAL_BIN" "$KESTRAL_BIN_DEST"
   HAVE_BIN=1
 fi
 
-KESTRAL_CONF=/etc/kestral/kestral-server.conf
 if [ ! -f "$KESTRAL_CONF" ]; then
-  cat > "$KESTRAL_CONF" <<EOF
+  if [ -f "$OLD_KESTRAL_CONF" ]; then
+    install -m 0640 -o root -g "$KESTRAL_USER" "$OLD_KESTRAL_CONF" "$KESTRAL_CONF"
+  else
+    cat > "$KESTRAL_CONF" <<EOF
 # Kestral Server config (keys must match the Kestral Server binary)
 listen = 127.0.0.1:${KESTRAL_PORT}
 # Never listen on a public address. Tor reaches this port on loopback only.
-data_dir = /var/lib/kestral/store
+data_dir = ${KESTRAL_MAILBOX_DIR}
 message_ttl_days = 14
 max_packet_bytes = 1048576
 max_messages_per_mailbox = 10000
 # 5 GiB mailbox, so an offline user can receive several large files.
 max_mailbox_bytes = 5368709120
 EOF
-  chown root:"$KESTRAL_USER" "$KESTRAL_CONF"
-  chmod 640 "$KESTRAL_CONF"
-else
-  # Raise the old default mailbox limits (64 MiB and 5000 packets).
-  # Other custom values stay as they are.
-  if grep -Eq '^[[:space:]]*max_mailbox_bytes[[:space:]]*=[[:space:]]*67108864[[:space:]]*$' "$KESTRAL_CONF"; then
-    sed -i -E 's/^[[:space:]]*max_mailbox_bytes[[:space:]]*=[[:space:]]*67108864[[:space:]]*$/max_mailbox_bytes = 5368709120/' "$KESTRAL_CONF"
-    KESTRAL_RESTART=1
-  fi
-  if grep -Eq '^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$' "$KESTRAL_CONF"; then
-    sed -i -E 's/^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$/max_messages_per_mailbox = 10000/' "$KESTRAL_CONF"
-    KESTRAL_RESTART=1
   fi
 fi
 
-cat > /etc/systemd/system/kestral-server.service <<EOF
+# Point the config at the mailbox folder under /kestrel.
+if grep -Eq '^[[:space:]]*data_dir[[:space:]]*=' "$KESTRAL_CONF"; then
+  CUR_DATA_DIR="$(sed -nE 's/^[[:space:]]*data_dir[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$KESTRAL_CONF" | tail -n 1)"
+  if [ "$CUR_DATA_DIR" != "$KESTRAL_MAILBOX_DIR" ]; then
+    sed -i -E "s|^[[:space:]]*data_dir[[:space:]]*=.*\$|data_dir = ${KESTRAL_MAILBOX_DIR}|" "$KESTRAL_CONF"
+  fi
+else
+  printf '\ndata_dir = %s\n' "$KESTRAL_MAILBOX_DIR" >> "$KESTRAL_CONF"
+fi
+
+# Raise the old default mailbox limits (64 MiB and 5000 packets).
+# Other custom values stay as they are.
+if grep -Eq '^[[:space:]]*max_mailbox_bytes[[:space:]]*=[[:space:]]*67108864[[:space:]]*$' "$KESTRAL_CONF"; then
+  sed -i -E 's/^[[:space:]]*max_mailbox_bytes[[:space:]]*=[[:space:]]*67108864[[:space:]]*$/max_mailbox_bytes = 5368709120/' "$KESTRAL_CONF"
+fi
+if grep -Eq '^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$' "$KESTRAL_CONF"; then
+  sed -i -E 's/^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$/max_messages_per_mailbox = 10000/' "$KESTRAL_CONF"
+fi
+chown root:"$KESTRAL_USER" "$KESTRAL_CONF"
+chmod 640 "$KESTRAL_CONF"
+
+# Remove old copies only after the new files exist. rmdir keeps unexpected files.
+if [ -f "$KESTRAL_CONF" ] && [ -f "$OLD_KESTRAL_CONF" ]; then
+  rm -f "$OLD_KESTRAL_CONF"
+fi
+if [ -f "$KESTRAL_BIN_DEST" ] && [ -f "$OLD_KESTRAL_BIN" ]; then
+  rm -f "$OLD_KESTRAL_BIN"
+fi
+cleanup_old_dir() {
+  local d="$1"
+  [ -d "$d" ] || return 0
+  rmdir "$d" 2>/dev/null || warn "Old folder still contains files: $d"
+}
+if [ -n "$OLD_CONF_DATA_DIR" ] && [ "$OLD_CONF_DATA_DIR" != "$OLD_KESTRAL_DATA" ] && [ "$OLD_CONF_DATA_DIR" != "$KESTRAL_MAILBOX_DIR" ]; then
+  cleanup_old_dir "$OLD_CONF_DATA_DIR"
+fi
+cleanup_old_dir "$OLD_KESTRAL_DATA"
+cleanup_old_dir /var/lib/kestral
+cleanup_old_dir /opt/kestral/bin
+cleanup_old_dir /opt/kestral
+cleanup_old_dir /etc/kestral
+
+cat > "$KESTRAL_UNIT" <<EOF
 [Unit]
 Description=Kestral Server (store-and-forward relay, reachable only via Tor)
 After=network-online.target tor.service
 Wants=network-online.target tor.service
-ConditionPathExists=/opt/kestral/bin/kestral-server
+ConditionPathExists=${KESTRAL_BIN_DEST}
 
 [Service]
 Type=simple
 User=${KESTRAL_USER}
 Group=${KESTRAL_USER}
-ExecStart=/opt/kestral/bin/kestral-server --config /etc/kestral/kestral-server.conf
+ExecStart=${KESTRAL_BIN_DEST} --config ${KESTRAL_CONF}
 Restart=on-failure
 RestartSec=5
-StateDirectory=kestral
-StateDirectoryMode=0700
+ReadWritePaths=${KESTRAL_MAILBOX_DIR}
 UMask=0077
 LimitNOFILE=4096
 ### sandboxing ###
@@ -573,25 +668,20 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 [Install]
 WantedBy=multi-user.target
 EOF
+chown root:root "$KESTRAL_UNIT"
+chmod 0644 "$KESTRAL_UNIT"
+ln -sfn "$KESTRAL_UNIT" "$KESTRAL_UNIT_LINK"
 systemctl daemon-reload
 
 if [ "$HAVE_BIN" = "1" ]; then
-  if [ "$KESTRAL_RESTART" = "1" ] && systemctl is-active --quiet kestral-server; then
-    systemctl enable kestral-server >/dev/null 2>&1 || true
-    if systemctl restart kestral-server >/dev/null 2>&1; then
-      log "Kestral Server service restarted with the updated binary and config"
-    else
-      warn "kestral-server did not restart. Check: journalctl -u kestral-server"
-    fi
+  systemctl enable kestral-server >/dev/null 2>&1 || true
+  if systemctl restart kestral-server >/dev/null 2>&1 && sleep 1 && systemctl is-active --quiet kestral-server; then
+    log "Kestral Server service is active (files: ${KESTRAL_SERVER_DIR}, mailboxes: ${KESTRAL_MAILBOX_DIR})"
   else
-    if systemctl enable --now kestral-server >/dev/null 2>&1; then
-      log "Kestral Server service enabled"
-    else
-      warn "kestral-server did not start. Check: journalctl -u kestral-server"
-    fi
+    warn "kestral-server did not start. Check: journalctl -u kestral-server"
   fi
 else
-  warn "No Kestral Server binary found. Put it at /opt/kestral/bin/kestral-server (owner root, mode 0750),"
+  warn "No Kestral Server binary found. Put it at ${KESTRAL_BIN_DEST} (owner root, mode 0750),"
   warn "then run: systemctl enable --now kestral-server"
 fi
 
@@ -613,6 +703,8 @@ cat <<EOF
  Kernel + module policy:   active now; full effect after reboot
  Journal:                  RAM only (no logs after reboot)
  Auto security updates:    on, auto-reboot at 03:30 if needed
+ Kestral Server files:     ${KESTRAL_SERVER_DIR}
+ Kestral Server mailboxes: ${KESTRAL_MAILBOX_DIR}
  Kestral Server service:   $([ "$HAVE_BIN" = "1" ] && echo "enabled" || echo "not installed yet (no binary)")
 
  NEXT STEPS

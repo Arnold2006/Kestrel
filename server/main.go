@@ -21,6 +21,11 @@ import (
 	"time"
 )
 
+const (
+	defaultConfigPath = "/kestrel/server/kestral-server.conf"
+	defaultDataDir    = "/kestrel/mailbox"
+)
+
 type Config struct {
 	Listen                string
 	DataDir               string
@@ -32,10 +37,10 @@ type Config struct {
 
 func defaultConfig() Config {
 	return Config{
-		Listen:                "127.0.0.1:8422",
-		DataDir:               "/var/lib/kestral/store",
-		MessageTTLDays:        14,
-		MaxPacketBytes:        1048576,
+		Listen:         "127.0.0.1:8422",
+		DataDir:        defaultDataDir,
+		MessageTTLDays: 14,
+		MaxPacketBytes: 1048576,
 		// 5 GiB lets an offline user receive several large files.
 		// 10,000 packets covers 5 GiB of 1 MiB packets, the largest allowed.
 		MaxMessagesPerMailbox: 10000,
@@ -143,7 +148,7 @@ func (c Config) validate() error {
 }
 
 func main() {
-	configPath := flag.String("config", "/etc/kestral/kestral-server.conf", "path to config file")
+	configPath := flag.String("config", defaultConfigPath, "path to config file")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.LUTC)

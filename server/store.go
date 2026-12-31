@@ -38,7 +38,7 @@ type Message struct {
 	Data    []byte
 }
 
-// Store keeps opaque messages in one folder per mailbox.
+// Store keeps opaque messages in one folder per mailbox directly under dir.
 // The server only stores a SHA-256 hash of each mailbox read key.
 type Store struct {
 	dir         string
@@ -52,7 +52,11 @@ type Store struct {
 }
 
 func NewStore(dir string, ttl time.Duration, maxMessages int, maxBytes int64) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(dir, "mailboxes"), 0o700); err != nil {
+	oldRoot := filepath.Join(dir, "mailboxes")
+	if st, err := os.Stat(oldRoot); err == nil && st.IsDir() {
+		return nil, fmt.Errorf("%s has an old mailboxes folder; move its folders into %s or run install.sh", oldRoot, dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	return &Store{
@@ -65,7 +69,7 @@ func NewStore(dir string, ttl time.Duration, maxMessages int, maxBytes int64) (*
 }
 
 func (s *Store) mailboxDir(id string) string {
-	return filepath.Join(s.dir, "mailboxes", id)
+	return filepath.Join(s.dir, id)
 }
 
 func (s *Store) mailboxExists(id string) bool {
@@ -266,7 +270,7 @@ func (s *Store) LastSeen(id string) (time.Time, bool, error) {
 func (s *Store) Cleanup() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	root := filepath.Join(s.dir, "mailboxes")
+	root := s.dir
 	boxes, err := os.ReadDir(root)
 	if err != nil {
 		return
