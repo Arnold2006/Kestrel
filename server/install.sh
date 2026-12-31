@@ -533,6 +533,18 @@ max_packet_bytes = 1048576
 max_messages_per_mailbox = 10000
 # 5 GiB mailbox, so an offline user can receive several large files.
 max_mailbox_bytes = 5368709120
+# Deposit rate limits per sender. Values are per minute; 0 turns a check off.
+# A sender is a separate rate key in the Kestrel account, not the user ID.
+rate_sender_mailbox_packets_per_min = 120
+rate_sender_mailbox_bytes_per_min = 67108864
+rate_sender_total_packets_per_min = 360
+rate_sender_total_bytes_per_min = 201326592
+rate_unsigned_mailbox_packets_per_min = 120
+rate_unsigned_mailbox_bytes_per_min = 67108864
+rate_global_packets_per_min = 1200
+rate_global_bytes_per_min = 536870912
+# Old clients cannot sign deposits. Set to false to refuse them.
+allow_unsigned_deposits = true
 EOF
 fi
 
@@ -554,6 +566,23 @@ fi
 if grep -Eq '^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$' "$KESTREL_CONF"; then
   sed -i -E 's/^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$/max_messages_per_mailbox = 10000/' "$KESTREL_CONF"
 fi
+
+# Add new rate-limit keys to old configs. Custom values stay as they are.
+ensure_conf_key() {
+  local key="$1" val="$2"
+  if ! grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$KESTREL_CONF"; then
+    printf '%s = %s\n' "$key" "$val" >> "$KESTREL_CONF"
+  fi
+}
+ensure_conf_key rate_sender_mailbox_packets_per_min 120
+ensure_conf_key rate_sender_mailbox_bytes_per_min 67108864
+ensure_conf_key rate_sender_total_packets_per_min 360
+ensure_conf_key rate_sender_total_bytes_per_min 201326592
+ensure_conf_key rate_unsigned_mailbox_packets_per_min 120
+ensure_conf_key rate_unsigned_mailbox_bytes_per_min 67108864
+ensure_conf_key rate_global_packets_per_min 1200
+ensure_conf_key rate_global_bytes_per_min 536870912
+ensure_conf_key allow_unsigned_deposits true
 chown root:"$KESTREL_USER" "$KESTREL_CONF"
 chmod 640 "$KESTREL_CONF"
 

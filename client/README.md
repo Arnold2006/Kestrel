@@ -6,6 +6,18 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.16:** Kestrel signs each message deposit with a separate account rate
+  key. The server uses it for a per-sender deposit rate limit. When a deposit
+  hits the limit (HTTP 429), Kestrel waits for the time the server asks and
+  then sends the same packet again. A new client works with an older server,
+  and older clients still work with the updated server. The rate key is a
+  stable pseudonym: the server can see that one account sends packets to
+  different mailboxes, but the rate key is not the user ID. Old accounts get
+  a rate key at first login. Old clients do not retry a 429 answer and share
+  one unsigned limit per mailbox (120 packets or 64 MiB per minute), so a
+  large file sent from an old client can stop with `rate limit exceeded`
+  until the limit refills. Large file sends can take longer when they hit
+  the limit.
 - **0.9.15:** Text messages arrive quickly, even when large files are waiting
   in the mailbox. Text, group text, contact requests, profile pictures, group
   invites and group leave notices are high priority, and so is the first
@@ -47,7 +59,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.15-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.16-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
@@ -55,7 +67,7 @@ touches the data folder or `kestrel.vault`.
 
 ## Install
 
-1. Run `Kestrel-0.9.15-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.16-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -156,8 +168,10 @@ The app needs an internet connection.
 ## What the client does
 
 - Account: one Ed25519 identity key pair. The public key (64 hex
-  characters) is the user ID. A random 32-byte mailbox ID and read key
-  are made for each account.
+  characters) is the user ID. A separate Ed25519 rate key pair signs
+  deposits for the server rate limit. The rate public key is not the user
+  ID. A random 32-byte mailbox ID and read key are made for each account.
+  Old accounts get a rate key at first login.
 - Local vault: one file, `kestrel.vault`, in `<base>\<username>`. The
   base folder comes from the installer (default `C:\KestrelData`). If
   the installer value is missing, the fallback is
@@ -259,6 +273,26 @@ The app needs an internet connection.
   compatible. Priority delivery needs this client on both sides and a server
   with priority support. A new client still works with an older server, but
   then packets arrive in arrival order.
+- Deposit signing and rate limit: Kestrel signs every deposit with the
+  account rate key. The request carries `X-Kestrel-Sender` (the 64-hex rate
+  public key) and `X-Kestrel-Signature` (the 128-hex Ed25519 signature).
+  The signature covers this exact text, with `\n` line breaks and no
+  trailing break: `kestrel-deposit-v1`, the mailbox ID (64 lowercase hex),
+  `high` or `normal`, and the SHA-256 of the packet (64 lowercase hex).
+  The priority word is `high` when the request has
+  `X-Kestrel-Priority: high`. A wrong signature gets `401`. When the server
+  answers `429` (rate limit), Kestrel waits for the `Retry-After` seconds
+  plus up to 1 second of random delay and sends the same packet again. It
+  retries at most 10 times and waits at most 70 seconds for one deposit. The
+  server limits each sender rate key per recipient mailbox (120 packets or
+  64 MiB per minute) and across all mailboxes (360 packets or 192 MiB per
+  minute). Unsigned deposits share one limit per mailbox (120 packets or
+  64 MiB per minute), and all deposits together are capped at 1200 packets
+  or 512 MiB per minute. Older clients do not sign deposits and still work
+  with the updated server. This client also works with an older server,
+  which ignores the new headers. The rate key is a stable pseudonym: the
+  server can link an account's deposits across recipient mailboxes, but the
+  rate key is not the user ID.
 - Padding: messages are padded to 256-byte buckets.
 - Links: `http://` and `https://` links in text messages are shown as
   clickable links. Click one to open it in your default browser. Other
@@ -408,6 +442,17 @@ The app needs an internet connection.
   chunk carries the session start as high priority, so a later text message
   arrives and decrypts before the rest of the file. Group text, invites, leave
   notices, contact requests and profile updates are marked high priority.
+- Deposit rate limit: deposits are signed with the account rate key. The
+  signature covers the mailbox ID, the priority flag and the packet hash. A
+  new account gets a rate key at creation; an old account gets one at first
+  login, and the key is saved in the vault. After a `429` answer, Kestrel
+  waits for `Retry-After` plus up to 1 second of jitter and sends the same
+  packet again. The retry stops after 10 retries, after 70 seconds of total
+  wait, when cancelled, or when the session closes. File chunks do not wait
+  inside the send lock: a throttled chunk releases the lock during its wait,
+  so other sends, receives and heartbeats still run. Unsigned deposits are
+  still sent by the unsigned `DepositAsync` path, and no signature headers
+  are added there.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
 - Users: the user folder is `<base>\<username>`; two users log in with
@@ -431,8 +476,16 @@ Run `dotnet test` to check them on your computer.
   Share the code only with people you trust.
 - The status endpoint is still open (API v1). It shows if a mailbox had
   a heartbeat in the last 120 seconds.
-- Requests are not signed yet. A per-sender rate limit is not added yet.
-  That is the next server step.
+- Deposits are signed with a separate rate key, but other requests are not
+  signed yet. The rate key is a stable pseudonym across the mailboxes one
+  account sends to. It is not the user ID, but the first packet of a new chat
+  carries the user ID, so a server operator can link that rate key to the
+  user ID at that moment. Anyone can make a new rate key for free, so the
+  shared unsigned limit and the global backstop still do the main work when
+  someone uses many identities. Old clients do not sign deposits and share
+  one unsigned limit per mailbox. Old clients do not retry 429 answers, so
+  a large file sent from an old client can stop with `rate limit exceeded`
+  after about 64 MiB in one minute. The updated client waits and continues.
 - There is no message delivery receipt and no offline queue limit
   warning in the app.
 - A media file is limited to 500 MB and is sent as up to 854 encrypted

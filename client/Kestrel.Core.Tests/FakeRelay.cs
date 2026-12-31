@@ -36,6 +36,14 @@ public sealed class FakeRelay : IDisposable
     public List<byte[]> Deposited = new();
     /// <summary>High-priority flag for each packet in Deposited, in the same order.</summary>
     public List<bool> DepositPriority = new();
+    /// <summary>X-Kestrel-Sender header for each deposit in Deposited, or empty when unsigned.</summary>
+    public List<string> DepositSenders = new();
+    /// <summary>X-Kestrel-Signature header for each deposit in Deposited, or empty when unsigned.</summary>
+    public List<string> DepositSignatures = new();
+    /// <summary>When positive, this many deposits get 429 before one is accepted.</summary>
+    public int RateLimitDeposits = 0;
+    /// <summary>Retry-After value in the 429 answer.</summary>
+    public int RateLimitRetryAfterSeconds = 0;
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public string BaseUrl => $"http://127.0.0.1:{Port}";
@@ -113,9 +121,11 @@ public sealed class FakeRelay : IDisposable
                 {
                     200 => "OK", 201 => "Created", 204 => "No Content", 400 => "Bad Request",
                     401 => "Unauthorized", 404 => "Not Found", 409 => "Conflict",
-                    413 => "Payload Too Large", 507 => "Insufficient Storage", _ => "Error"
+                    413 => "Payload Too Large", 429 => "Too Many Requests",
+                    507 => "Insufficient Storage", _ => "Error"
                 };
-                var respHead = $"HTTP/1.1 {status} {statusText}\r\nContent-Type: {contentType}\r\nContent-Length: {respBody.Length}\r\nConnection: close\r\n\r\n";
+                var retry = status == 429 ? $"Retry-After: {Math.Max(0, RateLimitRetryAfterSeconds)}\r\n" : "";
+                var respHead = $"HTTP/1.1 {status} {statusText}\r\nContent-Type: {contentType}\r\nContent-Length: {respBody.Length}\r\n{retry}Connection: close\r\n\r\n";
                 var headBytes = Encoding.ASCII.GetBytes(respHead);
                 await stream.WriteAsync(headBytes);
                 if (respBody.Length > 0) await stream.WriteAsync(respBody);
@@ -159,6 +169,11 @@ public sealed class FakeRelay : IDisposable
 
             if (method == "POST" && parts.Length == 4 && parts[3] == "messages")
             {
+                if (RateLimitDeposits > 0)
+                {
+                    RateLimitDeposits--;
+                    return (429, Json(new { error = "rate limit exceeded" }), "application/json");
+                }
                 if (body.Length == 0) return (400, Json(new { error = "empty message" }), "application/json");
                 if (body.Length > MaxPacketBytes)
                     return (413, Json(new { error = "message too big" }), "application/json");
@@ -166,9 +181,13 @@ public sealed class FakeRelay : IDisposable
                     return (507, Json(new { error = "mailbox is full" }), "application/json");
                 var highPriority = headers.TryGetValue(RelayClient.PriorityHeader, out var priority)
                     && string.Equals(priority.Trim(), "high", StringComparison.OrdinalIgnoreCase);
+                headers.TryGetValue(RelayClient.SenderHeader, out var senderHeader);
+                headers.TryGetValue(RelayClient.SignatureHeader, out var signatureHeader);
                 box.Packets.Add(new Packet { High = highPriority, Data = (byte[])body.Clone() });
                 Deposited.Add((byte[])body.Clone());
                 DepositPriority.Add(highPriority);
+                DepositSenders.Add(senderHeader ?? "");
+                DepositSignatures.Add(signatureHeader ?? "");
                 return (201, Json(new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }), "application/json");
             }
 

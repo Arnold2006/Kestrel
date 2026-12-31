@@ -12,6 +12,10 @@ public sealed class AccountData
     public string EdSecret { get; set; } = "";
     public string MailboxId { get; set; } = "";
     public string ReadKey { get; set; } = "";
+    /// <summary>Ed25519 public key as 64 hex chars. It signs deposits for the server rate limit. Not the user ID.</summary>
+    public string RateKeyPublic { get; set; } = "";
+    /// <summary>Ed25519 secret key of the deposit rate key, as 128 hex chars.</summary>
+    public string RateKeySecret { get; set; } = "";
     public uint PreKeyId { get; set; } = 1;
     public string SignedPreKeyPublic { get; set; } = "";
     public string SignedPreKeySecret { get; set; } = "";
@@ -506,6 +510,43 @@ public static class AccountFactory
         PruneSeenPreKeys(account);
     }
 
+    /// <summary>True when the account has a usable deposit rate key pair whose public key matches its secret.</summary>
+    public static bool HasRateKey(AccountData account)
+    {
+        if (account is null) return false;
+        var pubHex = account.RateKeyPublic ?? "";
+        var secretHex = account.RateKeySecret ?? "";
+        if (pubHex.Length != 64 || secretHex.Length != 128) return false;
+        try
+        {
+            var pub = Bytes.HexToBytes(pubHex);
+            var secret = Bytes.HexToBytes(secretHex);
+            if (pub.Length != 32 || secret.Length != 64) return false;
+            var probe = Encoding.UTF8.GetBytes("kestrel-rate-key-check");
+            return SodiumBox.Verify(SodiumBox.Sign(probe, secret), probe, pub);
+        }
+        catch (Exception)
+        {
+            // Bad key bytes cannot be used. Make a new pair.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Make sure the account has a separate deposit rate key. Old accounts
+    /// made before 0.9.16 get one on first login. Returns true when a new key
+    /// was made, so the caller saves the store.
+    /// </summary>
+    public static bool EnsureRateKey(AccountData account)
+    {
+        if (account is null) throw new ArgumentNullException(nameof(account));
+        if (HasRateKey(account)) return false;
+        var (pub, secret) = SodiumBox.NewIdentity();
+        account.RateKeyPublic = Bytes.BytesToHex(pub);
+        account.RateKeySecret = Bytes.BytesToHex(secret);
+        return true;
+    }
+
     public static AccountData NewAccount(string name)
     {
         name = (name ?? "").Trim();
@@ -513,6 +554,7 @@ public static class AccountFactory
         if (name.Length > 40) name = name[..40];
 
         var (edPub, edSecret) = SodiumBox.NewIdentity();
+        var (ratePub, rateSecret) = SodiumBox.NewIdentity();
         var mailboxId = Bytes.BytesToHex(Bytes.Random(32));
         var readKey = Bytes.BytesToHex(Bytes.Random(32));
         var (spkPub, spkSecret) = SodiumBox.NewExchangeKey();
@@ -525,6 +567,8 @@ public static class AccountFactory
             EdSecret = Bytes.BytesToHex(edSecret),
             MailboxId = mailboxId,
             ReadKey = readKey,
+            RateKeyPublic = Bytes.BytesToHex(ratePub),
+            RateKeySecret = Bytes.BytesToHex(rateSecret),
             PreKeyId = 1,
             SignedPreKeyPublic = Bytes.BytesToHex(spkPub),
             SignedPreKeySecret = Bytes.BytesToHex(spkSecret),

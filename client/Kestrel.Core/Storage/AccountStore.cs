@@ -153,6 +153,7 @@ public static class AccountStore
                 var store = ReadStore(vault);
                 // Repair the folder only after the passphrase is correct.
                 ProtectAccountFolder(dir, vault: vault);
+                EnsureRateKeySaved(store, vault);
                 return new OpenedAccount
                 {
                     Account = new LocalAccount { Name = name, FolderPath = dir },
@@ -206,6 +207,7 @@ public static class AccountStore
                         throw new VaultException("No user with this name exists on this computer. Check the username or click Create new user.");
                     if (legacyVault.Header.Version < 2) legacyVault.UpgradeToPortable(passphrase);
                     MoveLegacyFiles(baseDataDir, dir, legacyVault);
+                    EnsureRateKeySaved(legacyStore, legacyVault);
                     return new OpenedAccount
                     {
                         Account = new LocalAccount { Name = storedName.Length > 0 ? storedName : name, FolderPath = dir },
@@ -254,6 +256,13 @@ public static class AccountStore
         var store = JsonSerializer.Deserialize<StoreData>(json) ?? new StoreData();
         if (store.Account is null) throw new VaultException("The account file has no account.");
         return store;
+    }
+
+    /// <summary>Old accounts get a deposit rate key at first login.</summary>
+    private static void EnsureRateKeySaved(StoreData store, Vault vault)
+    {
+        if (store.Account is not null && AccountFactory.EnsureRateKey(store.Account))
+            vault.SaveStoreJson(JsonSerializer.Serialize(store));
     }
 
     private static bool LegacyVaultMatches(string legacyPath, string name, string passphrase)

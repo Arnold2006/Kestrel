@@ -189,6 +189,14 @@ public sealed class Messenger
 
     public AccountData Account => _store.Account ?? throw new InvalidOperationException("No account loaded.");
 
+    /// <summary>The account with a deposit rate key. Old accounts get one on first use.</summary>
+    private AccountData SigningAccount()
+    {
+        var account = Account;
+        if (AccountFactory.EnsureRateKey(account)) _save();
+        return account;
+    }
+
     /// <summary>Create the account mailbox on the relay if it does not exist yet.</summary>
     public async Task EnsureMailboxAsync(CancellationToken ct = default)
     {
@@ -316,7 +324,8 @@ public sealed class Messenger
             Caption = transfer.Caption,
             Data = chunk,
         };
-        await EncryptAndDepositAsync(contact, Protocol.EncodeEnvelope(envelope), ct).ConfigureAwait(false);
+        // A 429 is thrown to the caller, so the rate-limit wait runs outside the send lock.
+        await EncryptAndDepositAsync(contact, Protocol.EncodeEnvelope(envelope), ct, waitOnRateLimit: false).ConfigureAwait(false);
         transfer.SentChunks++;
         // Save the ratchet state after each chunk so a crash cannot reuse keys.
         _save();
@@ -413,7 +422,7 @@ public sealed class Messenger
         {
             try
             {
-                await EncryptAndDepositAsync(target, encoded, ct).ConfigureAwait(false);
+                await EncryptAndDepositAsync(target, encoded, ct, waitOnRateLimit: false).ConfigureAwait(false);
                 ok++;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -421,9 +430,9 @@ public sealed class Messenger
                 _save();
                 throw;
             }
-            catch (RelayException ex) when (ex.StatusCode == 507)
+            catch (RelayException ex) when (ex.StatusCode is 507 or 429)
             {
-                // Retry this chunk for the group when a member mailbox is full.
+                // Retry this chunk for the group when a member mailbox is full or rate limited.
                 _save();
                 throw;
             }
@@ -477,6 +486,11 @@ public sealed class Messenger
                 catch (RelayException ex) when (ex.StatusCode == 507)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(MediaLimits.MailboxFullRetrySeconds), ct).ConfigureAwait(false);
+                    continue;
+                }
+                catch (RelayException ex) when (ex.StatusCode == 429)
+                {
+                    await Task.Delay(_relay.RateLimitWait(ex.RetryAfter), ct).ConfigureAwait(false);
                     continue;
                 }
                 progress?.Invoke(transfer.SentChunks, transfer.TotalChunks);
@@ -560,6 +574,7 @@ public sealed class Messenger
                 {
                     if (!canContinue()) return Stopped();
                     var mailboxFull = false;
+                    var rateWait = TimeSpan.Zero;
                     await runLocked(async () =>
                     {
                         if (!canContinue()) return;
@@ -573,6 +588,11 @@ public sealed class Messenger
                             // The receiver mailbox is full. Release the lock and wait for it to drain.
                             mailboxFull = true;
                         }
+                        catch (RelayException ex) when (ex.StatusCode == 429)
+                        {
+                            // The server rate limit was reached. Release the lock and wait as asked.
+                            rateWait = _relay.RateLimitWait(ex.RetryAfter);
+                        }
                     });
                     if (!canContinue()) return Stopped();
                     if (mailboxFull)
@@ -581,6 +601,11 @@ public sealed class Messenger
                             file.FileName, file.Kind, transfer.SentChunks, total,
                             transfer.SentMembers, transfer.TotalMembers, isGroup));
                         await delay(TimeSpan.FromSeconds(MediaLimits.MailboxFullRetrySeconds));
+                        continue;
+                    }
+                    if (rateWait > TimeSpan.Zero)
+                    {
+                        await delay(rateWait);
                         continue;
                     }
                     progress?.Invoke(new MediaBatchProgress(MediaBatchStage.Sending, index, totalFiles,
@@ -863,7 +888,9 @@ public sealed class Messenger
         // Use a temporary session. The normal chat session starts with the
         // first text or media message.
         var packet = EncryptNewSession(contact, envelope, out _);
-        await _relay.DepositAsync(contact.MailboxId, packet, true, ct).ConfigureAwait(false);
+        var account = SigningAccount();
+        await _relay.DepositAsync(contact.MailboxId, packet, true,
+            account.RateKeyPublic, account.RateKeySecret, ct).ConfigureAwait(false);
 
         contact.ContactRequestPending = false;
         _save();
@@ -1021,7 +1048,7 @@ public sealed class Messenger
     }
 
     private async Task EncryptAndDepositAsync(Contact contact, byte[] envelope, CancellationToken ct,
-        bool highPriority = false)
+        bool highPriority = false, bool waitOnRateLimit = true)
     {
         RatchetState next;
         byte[] packet;
@@ -1038,7 +1065,9 @@ public sealed class Messenger
             packet = Protocol.BuildMessagePacket(ratchetPacket);
         }
 
-        await _relay.DepositAsync(contact.MailboxId, packet, highPriority, ct).ConfigureAwait(false);
+        var account = SigningAccount();
+        await _relay.DepositAsync(contact.MailboxId, packet, highPriority,
+            account.RateKeyPublic, account.RateKeySecret, ct, waitOnRateLimit).ConfigureAwait(false);
         // Keep the new ratchet state only after the relay has the packet.
         contact.Ratchet = next;
     }

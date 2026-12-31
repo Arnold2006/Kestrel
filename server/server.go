@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -8,24 +9,28 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	readKeyHeader  = "X-Kestrel-Read-Key"
-	priorityHeader = "X-Kestrel-Priority"
-	onlineWindow   = 120 * time.Second
-	maxCreateBody  = 1024
+	readKeyHeader   = "X-Kestrel-Read-Key"
+	priorityHeader  = "X-Kestrel-Priority"
+	senderHeader    = "X-Kestrel-Sender"
+	signatureHeader = "X-Kestrel-Signature"
+	onlineWindow    = 120 * time.Second
+	maxCreateBody   = 1024
 )
 
 type Server struct {
-	cfg   Config
-	store *Store
+	cfg     Config
+	store   *Store
+	limiter *rateLimiter
 }
 
 func NewServer(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store}
+	return &Server{cfg: cfg, store: store, limiter: newRateLimiter(cfg)}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -78,6 +83,43 @@ func parseReadKey(s string) ([]byte, bool) {
 
 func readKeyFromRequest(r *http.Request) ([]byte, bool) {
 	return parseReadKey(r.Header.Get(readKeyHeader))
+}
+
+// depositSignText is the exact text a client signs for one deposit. The
+// client builds the same text with its rate key.
+func depositSignText(id string, highPriority bool, body []byte) []byte {
+	priority := "normal"
+	if highPriority {
+		priority = "high"
+	}
+	sum := sha256.Sum256(body)
+	return []byte("kestrel-deposit-v1\n" + id + "\n" + priority + "\n" + hex.EncodeToString(sum[:]))
+}
+
+// verifySender checks the optional deposit signature headers. It returns the
+// sender rate public key as lowercase hex, or "" for an unsigned deposit.
+// ok is false when the headers are present but not valid.
+func verifySender(r *http.Request, id string, highPriority bool, body []byte) (senderHex string, ok bool) {
+	sender := strings.TrimSpace(r.Header.Get(senderHeader))
+	sigHex := strings.TrimSpace(r.Header.Get(signatureHeader))
+	if sender == "" && sigHex == "" {
+		return "", true
+	}
+	if len(sender) != 64 || len(sigHex) != 128 {
+		return "", false
+	}
+	pub, err := hex.DecodeString(sender)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return "", false
+	}
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return "", false
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pub), depositSignText(id, highPriority, body), sig) {
+		return "", false
+	}
+	return hex.EncodeToString(pub), true
 }
 
 func writeStoreErr(w http.ResponseWriter, err error) {
@@ -144,8 +186,24 @@ func (s *Server) handleDeposit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	highPriority := strings.EqualFold(strings.TrimSpace(r.Header.Get(priorityHeader)), "high")
+	senderHex, sigOK := verifySender(r, id, highPriority, data)
+	if !sigOK {
+		writeErr(w, http.StatusUnauthorized, "bad sender signature")
+		return
+	}
+	if senderHex == "" && !s.cfg.AllowUnsignedDeposits {
+		writeErr(w, http.StatusUnauthorized, "sender signature required")
+		return
+	}
+	reservation, retryAfter := s.limiter.reserve(senderHex, id, int64(len(data)))
+	if reservation == nil {
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
+		writeErr(w, http.StatusTooManyRequests, "rate limit exceeded")
+		return
+	}
 	created, err := s.store.DepositWithPriority(id, data, highPriority)
 	if err != nil {
+		reservation.Refund()
 		writeStoreErr(w, err)
 		return
 	}

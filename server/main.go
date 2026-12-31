@@ -33,6 +33,16 @@ type Config struct {
 	MaxPacketBytes        int64
 	MaxMessagesPerMailbox int
 	MaxMailboxBytes       int64
+
+	RateSenderMailboxPacketsPerMin   int64
+	RateSenderMailboxBytesPerMin     int64
+	RateSenderTotalPacketsPerMin     int64
+	RateSenderTotalBytesPerMin       int64
+	RateUnsignedMailboxPacketsPerMin int64
+	RateUnsignedMailboxBytesPerMin   int64
+	RateGlobalPacketsPerMin          int64
+	RateGlobalBytesPerMin            int64
+	AllowUnsignedDeposits            bool
 }
 
 func defaultConfig() Config {
@@ -45,6 +55,19 @@ func defaultConfig() Config {
 		// 10,000 packets covers 5 GiB of 1 MiB packets, the largest allowed.
 		MaxMessagesPerMailbox: 10000,
 		MaxMailboxBytes:       5 * 1024 * 1024 * 1024,
+
+		// Deposit rate limits per minute. 0 turns one check off.
+		RateSenderMailboxPacketsPerMin:   120,
+		RateSenderMailboxBytesPerMin:     64 * 1024 * 1024,
+		RateSenderTotalPacketsPerMin:     360,
+		RateSenderTotalBytesPerMin:       192 * 1024 * 1024,
+		RateUnsignedMailboxPacketsPerMin: 120,
+		RateUnsignedMailboxBytesPerMin:   64 * 1024 * 1024,
+		RateGlobalPacketsPerMin:          1200,
+		RateGlobalBytesPerMin:            512 * 1024 * 1024,
+		// Old clients cannot sign deposits yet. They are accepted under
+		// the shared unsigned mailbox limit.
+		AllowUnsignedDeposits: true,
 	}
 }
 
@@ -79,6 +102,25 @@ func loadConfig(path string) (Config, error) {
 			}
 			return n, nil
 		}
+		parseRate := func() (int64, error) {
+			n, err := parseInt()
+			if err != nil {
+				return 0, err
+			}
+			if n < 0 || n > rateMaxPerMin {
+				return 0, fmt.Errorf("line %d: %s must be between 0 and %d", lineNo, key, rateMaxPerMin)
+			}
+			return n, nil
+		}
+		parseBool := func() (bool, error) {
+			switch val {
+			case "true":
+				return true, nil
+			case "false":
+				return false, nil
+			}
+			return false, fmt.Errorf("line %d: %s must be true or false", lineNo, key)
+		}
 		switch key {
 		case "listen":
 			cfg.Listen = val
@@ -108,6 +150,60 @@ func loadConfig(path string) (Config, error) {
 				return cfg, err
 			}
 			cfg.MaxMailboxBytes = n
+		case "rate_sender_mailbox_packets_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateSenderMailboxPacketsPerMin = n
+		case "rate_sender_mailbox_bytes_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateSenderMailboxBytesPerMin = n
+		case "rate_sender_total_packets_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateSenderTotalPacketsPerMin = n
+		case "rate_sender_total_bytes_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateSenderTotalBytesPerMin = n
+		case "rate_unsigned_mailbox_packets_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateUnsignedMailboxPacketsPerMin = n
+		case "rate_unsigned_mailbox_bytes_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateUnsignedMailboxBytesPerMin = n
+		case "rate_global_packets_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateGlobalPacketsPerMin = n
+		case "rate_global_bytes_per_min":
+			n, err := parseRate()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.RateGlobalBytesPerMin = n
+		case "allow_unsigned_deposits":
+			b, err := parseBool()
+			if err != nil {
+				return cfg, err
+			}
+			cfg.AllowUnsignedDeposits = b
 		default:
 			return cfg, fmt.Errorf("line %d: unknown key %q", lineNo, key)
 		}
@@ -143,6 +239,23 @@ func (c Config) validate() error {
 	}
 	if c.MaxMessagesPerMailbox < 1 || c.MaxMailboxBytes < c.MaxPacketBytes {
 		return fmt.Errorf("mailbox limits are invalid")
+	}
+	for _, r := range []struct {
+		name string
+		val  int64
+	}{
+		{"rate_sender_mailbox_packets_per_min", c.RateSenderMailboxPacketsPerMin},
+		{"rate_sender_mailbox_bytes_per_min", c.RateSenderMailboxBytesPerMin},
+		{"rate_sender_total_packets_per_min", c.RateSenderTotalPacketsPerMin},
+		{"rate_sender_total_bytes_per_min", c.RateSenderTotalBytesPerMin},
+		{"rate_unsigned_mailbox_packets_per_min", c.RateUnsignedMailboxPacketsPerMin},
+		{"rate_unsigned_mailbox_bytes_per_min", c.RateUnsignedMailboxBytesPerMin},
+		{"rate_global_packets_per_min", c.RateGlobalPacketsPerMin},
+		{"rate_global_bytes_per_min", c.RateGlobalBytesPerMin},
+	} {
+		if r.val < 0 || r.val > rateMaxPerMin {
+			return fmt.Errorf("%s must be between 0 and %d", r.name, rateMaxPerMin)
+		}
 	}
 	return nil
 }
@@ -203,6 +316,11 @@ func main() {
 
 	log.Printf("mailbox limits: max_mailbox_bytes=%d max_messages_per_mailbox=%d message_ttl_days=%d",
 		cfg.MaxMailboxBytes, cfg.MaxMessagesPerMailbox, cfg.MessageTTLDays)
+	log.Printf("deposit rate limits per minute: sender_mailbox packets=%d bytes=%d sender_total packets=%d bytes=%d unsigned_mailbox packets=%d bytes=%d global packets=%d bytes=%d allow_unsigned_deposits=%t",
+		cfg.RateSenderMailboxPacketsPerMin, cfg.RateSenderMailboxBytesPerMin,
+		cfg.RateSenderTotalPacketsPerMin, cfg.RateSenderTotalBytesPerMin,
+		cfg.RateUnsignedMailboxPacketsPerMin, cfg.RateUnsignedMailboxBytesPerMin,
+		cfg.RateGlobalPacketsPerMin, cfg.RateGlobalBytesPerMin, cfg.AllowUnsignedDeposits)
 	log.Printf("listening on %s (loopback only)", cfg.Listen)
 
 	select {

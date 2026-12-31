@@ -1,14 +1,22 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Kestrel.Core.Crypto;
 
 namespace Kestrel.Core.Net;
 
 public sealed class RelayException : Exception
 {
     public int StatusCode { get; }
-    public RelayException(string message, int statusCode = 0) : base(message) { StatusCode = statusCode; }
+    /// <summary>Wait time from a 429 Retry-After header, when the server sent one.</summary>
+    public TimeSpan? RetryAfter { get; }
+    public RelayException(string message, int statusCode = 0, TimeSpan? retryAfter = null) : base(message)
+    {
+        StatusCode = statusCode;
+        RetryAfter = retryAfter;
+    }
 }
 
 public sealed class FetchedPacket
@@ -21,8 +29,17 @@ public sealed class FetchedPacket
 public sealed class RelayClient : IDisposable
 {
     public const string PriorityHeader = "X-Kestrel-Priority";
+    public const string SenderHeader = "X-Kestrel-Sender";
+    public const string SignatureHeader = "X-Kestrel-Signature";
+    /// <summary>How many times a deposit is retried after a 429 rate-limit answer.</summary>
+    public const int MaxRateLimitRetries = 10;
+    /// <summary>Longest total wait for rate-limit retries of one deposit.</summary>
+    public static readonly TimeSpan MaxRateLimitWait = TimeSpan.FromSeconds(70);
     private readonly HttpClient _http;
     private readonly string _baseUrl;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly Func<TimeSpan> _rateJitter;
+    private readonly CancellationTokenSource _disposeCts = new();
 
     /// <summary>
     /// Check and clean a server address. Only https:// and .onion addresses
@@ -94,9 +111,13 @@ public sealed class RelayClient : IDisposable
         return IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
     }
 
-    public RelayClient(string baseUrl, string? socksProxyUrl = null, HttpMessageHandler? handler = null)
+    public RelayClient(string baseUrl, string? socksProxyUrl = null, HttpMessageHandler? handler = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        Func<TimeSpan>? rateJitter = null)
     {
         _baseUrl = NormalizeBaseUrl(baseUrl);
+        _delay = delay ?? ((span, ct) => Task.Delay(span, ct));
+        _rateJitter = rateJitter ?? (() => TimeSpan.FromMilliseconds(Random.Shared.Next(0, 1001)));
 
         if (handler is null)
         {
@@ -129,14 +150,113 @@ public sealed class RelayClient : IDisposable
         DepositAsync(mailboxId, packet, false, ct);
 
     /// <summary>Deposit one packet. The server fetches a high-priority packet before normal packets.</summary>
-    public async Task DepositAsync(string mailboxId, byte[] packet, bool highPriority, CancellationToken ct = default)
+    public Task DepositAsync(string mailboxId, byte[] packet, bool highPriority, CancellationToken ct = default) =>
+        DepositCoreAsync(mailboxId, packet, highPriority, null, null, true, ct);
+
+    /// <summary>
+    /// Deposit one packet signed with the account rate key. The server uses
+    /// the key for its per-sender rate limit. After a 429 answer the client
+    /// waits the Retry-After time plus up to 1 second of jitter and sends the
+    /// same packet again. With <paramref name="waitOnRateLimit"/> false the
+    /// 429 answer is thrown as a <see cref="RelayException"/> instead, so a
+    /// caller can wait outside its own send lock.
+    /// </summary>
+    public Task DepositAsync(string mailboxId, byte[] packet, bool highPriority,
+        string senderKeyPublicHex, string senderKeySecretHex, CancellationToken ct = default,
+        bool waitOnRateLimit = true) =>
+        DepositCoreAsync(mailboxId, packet, highPriority, senderKeyPublicHex, senderKeySecretHex, waitOnRateLimit, ct);
+
+    /// <summary>The exact text signed for one deposit, as UTF-8 bytes.</summary>
+    public static byte[] DepositSignText(string mailboxId, bool highPriority, byte[] packet)
     {
-        using var content = new ByteArrayContent(packet);
+        var priority = highPriority ? "high" : "normal";
+        var hash = Convert.ToHexString(SHA256.HashData(packet)).ToLowerInvariant();
+        var text = $"kestrel-deposit-v1\n{mailboxId.ToLowerInvariant()}\n{priority}\n{hash}";
+        return Encoding.UTF8.GetBytes(text);
+    }
+
+    private async Task DepositCoreAsync(string mailboxId, byte[] packet, bool highPriority,
+        string? senderKeyPublicHex, string? senderKeySecretHex, bool waitOnRateLimit, CancellationToken ct)
+    {
+        var senderHex = "";
+        var signatureHex = "";
+        if (senderKeyPublicHex is not null || senderKeySecretHex is not null)
+        {
+            if (string.IsNullOrEmpty(senderKeyPublicHex) || string.IsNullOrEmpty(senderKeySecretHex))
+                throw new ArgumentException("Sender rate key is not complete.");
+            var secret = Bytes.HexToBytes(senderKeySecretHex);
+            var signature = SodiumBox.Sign(DepositSignText(mailboxId, highPriority, packet), secret);
+            senderHex = senderKeyPublicHex.ToLowerInvariant();
+            signatureHex = Convert.ToHexString(signature).ToLowerInvariant();
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+        var token = linked.Token;
+        var url = $"{_baseUrl}/v1/mailboxes/{mailboxId}/messages";
+        var waited = TimeSpan.Zero;
+        for (var attempt = 0; ; attempt++)
+        {
+            using var resp = await SendDepositOnceAsync(url, packet, highPriority, senderHex, signatureHex, token)
+                .ConfigureAwait(false);
+            if (resp.StatusCode == HttpStatusCode.TooManyRequests && waitOnRateLimit &&
+                attempt < MaxRateLimitRetries)
+            {
+                var wait = RateLimitWait(resp);
+                if (waited + wait <= MaxRateLimitWait)
+                {
+                    await _delay(wait, token).ConfigureAwait(false);
+                    waited += wait;
+                    continue;
+                }
+            }
+            await Check(resp, token).ConfigureAwait(false);
+            return;
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendDepositOnceAsync(string url, byte[] packet, bool highPriority,
+        string senderHex, string signatureHex, CancellationToken ct)
+    {
+        var content = new ByteArrayContent(packet);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         if (highPriority) content.Headers.TryAddWithoutValidation(PriorityHeader, "high");
-        using var resp = await _http.PostAsync($"{_baseUrl}/v1/mailboxes/{mailboxId}/messages", content, ct).ConfigureAwait(false);
-        await Check(resp, ct).ConfigureAwait(false);
+        var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        if (senderHex.Length > 0)
+        {
+            req.Headers.TryAddWithoutValidation(SenderHeader, senderHex);
+            req.Headers.TryAddWithoutValidation(SignatureHeader, signatureHex);
+        }
+        try
+        {
+            return await _http.SendAsync(req, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            req.Dispose();
+        }
     }
+
+    /// <summary>Wait time for one 429 answer: Retry-After (1 s when missing) plus jitter.</summary>
+    public TimeSpan RateLimitWait(TimeSpan? retryAfter)
+    {
+        var wait = retryAfter ?? TimeSpan.FromSeconds(1);
+        if (wait < TimeSpan.Zero) wait = TimeSpan.Zero;
+        if (wait > TimeSpan.FromSeconds(60)) wait = TimeSpan.FromSeconds(60);
+        var jitter = _rateJitter();
+        if (jitter < TimeSpan.Zero) jitter = TimeSpan.Zero;
+        return wait + jitter;
+    }
+
+    private static TimeSpan? RetryAfterFrom(HttpResponseMessage resp)
+    {
+        if (resp.StatusCode != HttpStatusCode.TooManyRequests) return null;
+        var retryAfter = resp.Headers.RetryAfter;
+        if (retryAfter?.Delta is TimeSpan delta) return delta;
+        if (retryAfter?.Date is DateTimeOffset date) return date - DateTimeOffset.UtcNow;
+        return TimeSpan.FromSeconds(1);
+    }
+
+    private TimeSpan RateLimitWait(HttpResponseMessage resp) => RateLimitWait(RetryAfterFrom(resp));
 
     public async Task<List<byte[]>> FetchAsync(string mailboxId, string readKeyHex, CancellationToken ct = default)
     {
@@ -184,10 +304,14 @@ public sealed class RelayClient : IDisposable
                 message = e.GetString() ?? message;
         }
         catch { /* keep the generic message */ }
-        throw new RelayException(message, (int)resp.StatusCode);
+        throw new RelayException(message, (int)resp.StatusCode, RetryAfterFrom(resp));
     }
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        try { _disposeCts.Cancel(); } catch { /* already gone */ }
+        _http.Dispose();
+    }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {

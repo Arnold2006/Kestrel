@@ -15,8 +15,9 @@ app encrypts every message and file on your PC before it leaves, and decrypts
 every incoming message and file on your PC. No server or other machine does
 this for you.** The only secret key the server sees is the mailbox read key,
 during requests. It stores only a hash of that key, and the key cannot open a
-message or file. For your messages and files, the server holds only sealed
-bytes that it cannot open.
+message or file. The app also sends a public rate key with each deposit for
+the rate limit. That key is not secret and is not your user ID. For your
+messages and files, the server holds only sealed bytes that it cannot open.
 
 ## The two parts
 
@@ -49,7 +50,7 @@ computer.
 
 ## Your account and keys
 
-When you create a user, the app makes three things on your computer:
+When you create a user, the app makes four things on your computer:
 
 - An **Ed25519 identity key pair**. Ed25519 is a signing key type. The public
   key is your user ID, shown as 64 hex characters. The private key stays in
@@ -57,6 +58,9 @@ When you create a user, the app makes three things on your computer:
 - A random **mailbox ID**. This is the name of your locker on the server.
 - A random **mailbox read key**. Only this key can fetch and delete your
   packets.
+- A separate **rate key** pair for the deposit rate limit. The public key
+  signs each deposit, and the private key stays in your vault. The rate key
+  is not your user ID. Old accounts get a rate key at first login.
 
 Your invite code holds your user ID, mailbox ID, public prekeys and a
 signature. The signature covers the signed prekey and its ID, checked with
@@ -87,9 +91,13 @@ How the app uses the mailbox:
 
 - **Create:** the app sends the mailbox ID and read key to the server. The
   server stores only the hash of the read key.
-- **Deposit:** the app sends a sealed packet to another mailbox. This needs
-  no read key. Anyone who knows a mailbox ID can deposit a packet, but only
-  the owner can fetch or delete packets.
+- **Deposit:** the app sends a sealed packet to another mailbox and signs
+  the deposit with the account rate key. The request carries the rate public
+  key and the signature. The server checks the signature and limits how much
+  each sender can deposit. Old clients send unsigned deposits and share one
+  limit for each mailbox. With or without a signature, anyone who knows a
+  mailbox ID can deposit a packet, but only the owner can fetch or delete
+  packets.
 - **Fetch:** the app sends the read key in a request header. It also sends
   `X-Kestrel-Priority: high` to ask for high-priority packets first. The
   server compares the read key with the stored hash and returns up to 8
@@ -115,6 +123,17 @@ cannot tell whether a marked packet holds text or something else.
 
 The 5 GB counts sealed packet bytes, not original file bytes. A 500 MB file
 uses about 700 MB of mailbox space, so 5 GB holds about seven 500 MB files.
+
+Deposits have a rate limit. A sender can send up to about 120 packets or
+64 MiB each minute to one mailbox, and up to 360 packets or 192 MiB each
+minute in total. Unsigned old clients share a limit of 120 packets or 64 MiB
+each minute for each mailbox. All deposits together are capped at 1200
+packets or 512 MiB each minute. When a limit is reached, the server answers
+`429` with the number of seconds to wait. The app waits that time plus up to
+one second of random delay and sends the same packet again. Old clients do
+not sign and do not wait when a limit is reached. With an old client, a large
+file to one person can stop with an error after about 64 MiB in one minute.
+The updated app waits and continues.
 
 ## Sending a message
 
@@ -176,8 +195,8 @@ sealed packet.
   Tor hides your IP address, and connections reach the server through the
   onion service. Your app does not learn the server's real IP address either.
 - **Your secret keys:** the server never gets your passphrase, vault key,
-  private keys, or the keys that encrypt messages and files. Those keys are
-  made on your PC and stay there.
+  private keys (including the rate key's private key), or the keys that
+  encrypt messages and files. Those keys are made on your PC and stay there.
 - **Your mailbox read key:** the app sends this key in create, fetch and
   heartbeat requests, so the server sees it while it handles each request.
   The server stores only a SHA-256 hash of it, not the key itself. This key
@@ -191,6 +210,12 @@ sealed packet.
   them.
 - **Your vault:** only you can open it with your passphrase. The server never
   gets it.
+- **Rate key:** each deposit carries a rate public key and a signature. The
+  rate key is a stable pseudonym: the server can see that one account
+  deposited packets to different mailboxes. It is not your user ID. But the
+  first packet of a new chat carries your user ID, and that deposit is signed
+  with your rate key, so a curious server operator can link that rate key to
+  your user ID at that moment.
 - **What the server can still see:** which mailbox IDs are active, packet
   count and sizes, which packets are marked high priority, when packets
   arrive, when they are fetched, and heartbeat or online times. Padding hides
@@ -199,9 +224,11 @@ sealed packet.
 - **Packet headers are not encrypted:** the first packet of a new chat shows
   the packet type, the sender's public user ID, an ephemeral public key and
   prekey numbers. Later packets show a ratchet header with a public key and
-  counters. A curious server operator can link a public user ID to a mailbox
-  but cannot read the message. A modified server could keep copies of packets
-  or log metadata. It still cannot decrypt them.
+  counters. A deposit also shows the rate public key and the signature, and
+  the server uses them for the rate limit. A curious server operator can link
+  a public user ID to a mailbox but cannot read the message. A modified
+  server could keep copies of packets or log metadata. It still cannot
+  decrypt them.
 - **Your invite code:** anyone who gets it knows your user ID and mailbox ID.
   They can check your online status and put packets in your mailbox. Share
   invite codes only with people you trust.
