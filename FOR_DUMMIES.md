@@ -1,6 +1,6 @@
 # Kestrel for Dummies
 
-Kestrel is a private chat app for Windows. It works with Kestral Server, a
+Kestrel is a private chat app for Windows. It works with Kestrel Server, a
 blind relay that stores sealed packets and cannot read them.
 
 Think of the server as a post office with lockers. Your app writes a message
@@ -22,7 +22,7 @@ bytes that it cannot open.
 
 - The **Kestrel app** runs on your Windows PC. It keeps your keys, vault,
   contacts and messages. It encrypts and decrypts everything on your PC.
-- **Kestral Server** runs on a Debian server. It stores sealed packets in
+- **Kestrel Server** runs on a Debian server. It stores sealed packets in
   mailboxes for users who are offline. It cannot open them.
 
 ## First, the app starts Tor

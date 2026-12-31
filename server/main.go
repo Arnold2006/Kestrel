@@ -1,4 +1,4 @@
-// Kestral Server - blind store-and-forward relay for the Kestrel messenger.
+// Kestrel Server - blind store-and-forward relay for the Kestrel messenger.
 //
 // The server never sees message keys or plaintext. It only stores opaque
 // packets in mailboxes and reports signed heartbeats as an online flag.
@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultConfigPath = "/kestrel/server/kestral-server.conf"
+	defaultConfigPath = "/kestrel/server/kestrel-server.conf"
 	defaultDataDir    = "/kestrel/mailbox"
 )
 
@@ -129,7 +129,7 @@ func (c Config) validate() error {
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
 		if host != "localhost" {
-			return fmt.Errorf("listen address %q is not loopback; Kestral Server must not listen publicly", c.Listen)
+			return fmt.Errorf("listen address %q is not loopback; Kestrel Server must not listen publicly", c.Listen)
 		}
 	}
 	if c.DataDir == "" {
@@ -152,7 +152,7 @@ func main() {
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	log.SetPrefix("kestral-server: ")
+	log.SetPrefix("kestrel-server: ")
 
 	cfg, err := loadConfig(*configPath)
 	if err != nil {

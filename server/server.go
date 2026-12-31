@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	readKeyHeader = "X-Kestral-Read-Key"
+	readKeyHeader = "X-Kestrel-Read-Key"
 	onlineWindow  = 120 * time.Second
 	maxCreateBody = 1024
 )

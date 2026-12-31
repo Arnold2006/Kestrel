@@ -335,7 +335,7 @@ func TestExpiry(t *testing.T) {
 
 func TestLoadFiveGigabyteMailboxConfig(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "kestral-server.conf")
+	p := filepath.Join(dir, "kestrel-server.conf")
 	conf := "listen = 127.0.0.1:8422\ndata_dir = " + dir + "/data\nmessage_ttl_days = 14\nmax_packet_bytes = 1048576\nmax_messages_per_mailbox = 10000\nmax_mailbox_bytes = 5368709120\n"
 	if err := os.WriteFile(p, []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
@@ -359,8 +359,8 @@ func TestDefaultPaths(t *testing.T) {
 	if cfg.DataDir != "/kestrel/mailbox" {
 		t.Fatalf("default data_dir = %q, want /kestrel/mailbox", cfg.DataDir)
 	}
-	if defaultConfigPath != "/kestrel/server/kestral-server.conf" {
-		t.Fatalf("default config path = %q, want /kestrel/server/kestral-server.conf", defaultConfigPath)
+	if defaultConfigPath != "/kestrel/server/kestrel-server.conf" {
+		t.Fatalf("default config path = %q, want /kestrel/server/kestrel-server.conf", defaultConfigPath)
 	}
 }
 
@@ -410,7 +410,7 @@ func TestDefaultMailboxLimits(t *testing.T) {
 
 func TestConfig(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "kestral-server.conf")
+	p := filepath.Join(dir, "kestrel-server.conf")
 	good := "listen = 127.0.0.1:9000\ndata_dir = " + dir + "/data\nmessage_ttl_days = 7\nmax_packet_bytes = 4096\nmax_messages_per_mailbox = 10\nmax_mailbox_bytes = 8192\n"
 	if err := os.WriteFile(p, []byte(good), 0o600); err != nil {
 		t.Fatal(err)

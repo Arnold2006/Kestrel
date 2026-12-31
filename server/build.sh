@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build Kestral Server as a static Linux binary.
+# Build Kestrel Server as a static Linux binary.
 #
 # Usage: ./build.sh [amd64|arm64]   (default: amd64)
-# Output: ./kestral-server-<arch>   (copy it to the server as 'kestral-server')
+# Output: ./kestrel-server-<arch>   (copy it to the server as 'kestrel-server')
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -13,5 +13,5 @@ case "$ARCH" in
 esac
 
 CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" \
-  -o "kestral-server-$ARCH" .
-echo "Built kestral-server-$ARCH"
+  -o "kestrel-server-$ARCH" .
+echo "Built kestrel-server-$ARCH"

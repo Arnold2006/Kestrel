@@ -12,8 +12,8 @@ client/Kestrel.App/Tor/geoip
 client/Kestrel.App/Tor/geoip6
 
 # Server build output (built by server/build.sh)
-server/kestral-server-amd64
-server/kestral-server-arm64
+server/kestrel-server-amd64
+server/kestrel-server-arm64
 
 # Freebuff local data
 .freebuff/

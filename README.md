@@ -1,13 +1,13 @@
 # Kestrel
 
-Kestrel is a private messenger for Windows 11. It talks to Kestral Server, a
+Kestrel is a private messenger for Windows 11. It talks to Kestrel Server, a
 blind relay that stores sealed packets and cannot read them.
 
 ## Layout
 
 - `client/` - the Windows 11 client: WPF app, core library, tests and MSI
   installer. See [client/README.md](client/README.md).
-- `server/` - Kestral Server: Go relay code, tests, build script and the
+- `server/` - Kestrel Server: Go relay code, tests, build script and the
   Debian 13 install and hardening script. See [server/README.md](server/README.md).
 
 The two parts are independent. The client and the server share only the

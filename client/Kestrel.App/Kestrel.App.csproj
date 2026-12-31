@@ -9,10 +9,10 @@
     <AssemblyName>Kestrel</AssemblyName>
     <RootNamespace>Kestrel.App</RootNamespace>
     <ApplicationIcon>Assets\Kestrel.ico</ApplicationIcon>
-    <Version>0.9.13</Version>
-    <FileVersion>0.9.13.0</FileVersion>
-    <InformationalVersion>0.9.13</InformationalVersion>
-    <AssemblyVersion>0.9.13.0</AssemblyVersion>
+    <Version>0.9.14</Version>
+    <FileVersion>0.9.14.0</FileVersion>
+    <InformationalVersion>0.9.14</InformationalVersion>
+    <AssemblyVersion>0.9.14.0</AssemblyVersion>
     <Platforms>x64</Platforms>
     <!-- Only bundle the x64 LibVLC codecs in this x64 installer. -->
     <VlcWindowsX64Enabled>true</VlcWindowsX64Enabled>

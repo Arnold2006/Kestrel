@@ -17,7 +17,7 @@ public sealed class FetchedPacket
     public string Data { get; set; } = "";
 }
 
-/// <summary>Client for the Kestral Server API v1.</summary>
+/// <summary>Client for the Kestrel Server API v1.</summary>
 public sealed class RelayClient : IDisposable
 {
     private readonly HttpClient _http;
@@ -135,7 +135,7 @@ public sealed class RelayClient : IDisposable
     public async Task<List<byte[]>> FetchAsync(string mailboxId, string readKeyHex, CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/mailboxes/{mailboxId}/messages");
-        req.Headers.TryAddWithoutValidation("X-Kestral-Read-Key", readKeyHex);
+        req.Headers.TryAddWithoutValidation("X-Kestrel-Read-Key", readKeyHex);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         var bytes = await Check(resp, ct).ConfigureAwait(false);
         var doc = JsonSerializer.Deserialize<FetchResponse>(bytes, JsonOpts);
@@ -151,7 +151,7 @@ public sealed class RelayClient : IDisposable
     public async Task HeartbeatAsync(string mailboxId, string readKeyHex, CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/v1/mailboxes/{mailboxId}/heartbeat");
-        req.Headers.TryAddWithoutValidation("X-Kestral-Read-Key", readKeyHex);
+        req.Headers.TryAddWithoutValidation("X-Kestrel-Read-Key", readKeyHex);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         await Check(resp, ct).ConfigureAwait(false);
     }

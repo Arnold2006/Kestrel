@@ -1,8 +1,15 @@
 # Kestrel client (Windows 11)
 
-Kestrel is the desktop app for Kestral Server. It keeps your keys and
+Kestrel is the desktop app for Kestrel Server. It keeps your keys and
 messages on your computer only. The server stores sealed packets and
 cannot read them.
+
+## Release notes
+
+- **0.9.14:** Clients 0.9.13 and older must install 0.9.14. The client and
+  server now use the corrected `X-Kestrel-Read-Key` request header. The old
+  header name is not accepted, so older clients cannot fetch messages or send
+  heartbeats to the updated server.
 
 ## Folders
 
@@ -31,7 +38,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.13-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.14-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
@@ -39,7 +46,7 @@ touches the data folder or `kestrel.vault`.
 
 ## Install
 
-1. Run `Kestrel-0.9.13-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.14-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.

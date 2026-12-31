@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace Kestrel.Core.Tests;
 
 /// <summary>
-/// Small in-memory relay for tests. It speaks the Kestral Server v1 HTTP API
+/// Small in-memory relay for tests. It speaks the Kestrel Server v1 HTTP API
 /// over a plain TCP socket on 127.0.0.1.
 /// </summary>
 public sealed class FakeRelay : IDisposable
@@ -130,7 +130,7 @@ public sealed class FakeRelay : IDisposable
         var id = parts[2];
         if (id.Length != 64) return (400, Json(new { error = "id must be 64 hex characters" }), "application/json");
 
-        headers.TryGetValue("X-Kestral-Read-Key", out var readKey);
+        headers.TryGetValue("X-Kestrel-Read-Key", out var readKey);
 
         lock (_lock)
         {

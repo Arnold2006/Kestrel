@@ -1,6 +1,6 @@
-# Kestral Server
+# Kestrel Server
 
-Kestral Server is the relay for Kestrel. It is a small Go server that stores
+Kestrel Server is the relay for Kestrel. It is a small Go server that stores
 sealed packets in mailboxes. It has no keys and cannot read messages. It is
 made for one Debian 13 server and is reachable only through a Tor v3 onion
 service.
@@ -14,21 +14,21 @@ service.
 - `build.sh` - build a static Linux binary for amd64 or arm64.
 - `install.sh` - install and harden the server on Debian 13: SSH, nftables
   firewall, fail2ban, auditd, AppArmor, chrony, automatic updates, Tor onion
-  service, the `kestral` system user, folders and the systemd unit.
+  service, the `kestrel` system user, folders and the systemd unit.
 
 ## Server folders
 
-- `/kestrel/server` holds the Kestral Server files:
-  - `kestral-server` - the binary.
-  - `kestral-server.conf` - the config file.
-  - `kestral-server.service` - the systemd unit. It is linked as
-    `/etc/systemd/system/kestral-server.service`.
+- `/kestrel/server` holds the Kestrel Server files:
+  - `kestrel-server` - the binary.
+  - `kestrel-server.conf` - the config file.
+  - `kestrel-server.service` - the systemd unit. It is linked as
+    `/etc/systemd/system/kestrel-server.service`.
   - `install.sh` - a copy of the installer.
 - `/kestrel/mailbox` holds one folder for each mailbox. This is the
   `data_dir` in the config.
 
 Debian and Tor keep some files in their own system folders:
-`/var/lib/tor/kestral` (the onion keys and hostname), `/etc/tor/torrc` and
+`/var/lib/tor/kestrel` (the onion keys and hostname), `/etc/tor/torrc` and
 the hardening files in `/etc`. Keep those in their system folders.
 
 ## Build and test
@@ -40,33 +40,33 @@ go test ./...
 ./build.sh amd64
 ```
 
-The binary is `kestral-server-amd64`.
+The binary is `kestrel-server-amd64`.
 
 ## Install on Debian 13
 
 1. Copy `install.sh` and the binary to the server as `/tmp/install.sh` and
-   `/tmp/kestral-server`.
+   `/tmp/kestrel-server`.
 2. Run the script as root:
 
    ```
-   sudo KESTRAL_BIN=/tmp/kestral-server bash /tmp/install.sh
+   sudo KESTREL_BIN=/tmp/kestrel-server bash /tmp/install.sh
    ```
 
    The script installs the binary, config, unit and a copy of the installer
    in `/kestrel/server`. It creates `/kestrel/mailbox` and starts the service.
-   Then remove the temporary copies: `rm -f /tmp/kestral-server /tmp/install.sh`.
+   Then remove the temporary copies: `rm -f /tmp/kestrel-server /tmp/install.sh`.
 3. Open a new SSH login to check that it still works.
 4. Run `reboot` once to apply all kernel settings.
 
 After the reboot, check the services and read the onion address:
 
 ```
-systemctl status tor kestral-server
-sudo cat /var/lib/tor/kestral/hostname
+systemctl status tor kestrel-server
+sudo cat /var/lib/tor/kestrel/hostname
 ```
 
 The server listens on loopback only (`127.0.0.1:8422` by default). Its config
-file is `/kestrel/server/kestral-server.conf` and its mailboxes are in
+file is `/kestrel/server/kestrel-server.conf` and its mailboxes are in
 `/kestrel/mailbox`. By default a mailbox holds up to 5 GB (5 GiB, 5368709120
 bytes) and 10,000 packets. Each fetch returns at most 8 packets, so large
 files from Kestrel arrive over several fetches. The rest stay in the mailbox
@@ -83,30 +83,22 @@ time to receive them.
 
 ## Update an installed server
 
-The installer moves an old layout to the new folders. It stops the service,
-moves mailbox folders from `/var/lib/kestral/store/mailboxes` to
-`/kestrel/mailbox`, copies the old config to
-`/kestrel/server/kestral-server.conf` with `data_dir = /kestrel/mailbox`, and
-keeps other config values. It also moves an old binary from `/opt/kestral`,
-removes old files and folders when they are empty, and restarts the service.
-
 1. Build the new binary: `./build.sh amd64`.
-2. Copy `kestral-server-amd64` to the server as `/tmp/kestral-server`.
+2. Copy `kestrel-server-amd64` to the server as `/tmp/kestrel-server`.
 3. Optional: keep a copy of the old binary for rollback:
-   `sudo cp -a /kestrel/server/kestral-server /kestrel/server/kestral-server.old`.
+   `sudo cp -a /kestrel/server/kestrel-server /kestrel/server/kestrel-server.old`.
 4. Run the installed copy of the installer:
 
    ```
-   sudo KESTRAL_BIN=/tmp/kestral-server bash /kestrel/server/install.sh
-   rm -f /tmp/kestral-server
+   sudo KESTREL_BIN=/tmp/kestrel-server bash /kestrel/server/install.sh
+   rm -f /tmp/kestrel-server
    ```
 
-   On a server that still has only the old installer, run
-   `sudo KESTRAL_BIN=/tmp/kestral-server bash /tmp/install.sh` instead, then
-   remove the `/tmp` copies.
+   The installer stops the service, installs the new binary and config, fixes
+   folder owners, updates the systemd unit and starts the service again.
 5. The installer raises old default mailbox limits (`5000` and `67108864`).
    If you use custom mailbox limits, edit
-   `/kestrel/server/kestral-server.conf` and set:
+   `/kestrel/server/kestrel-server.conf` and set:
 
    ```
    max_messages_per_mailbox = 10000
@@ -115,12 +107,12 @@ removes old files and folders when they are empty, and restarts the service.
 
    A server that still has the old limits stops accepting new packets when its
    mailbox reaches 64 MiB or 5000 packets. After a manual edit, restart the
-   service with `sudo systemctl restart kestral-server`.
+   service with `sudo systemctl restart kestrel-server`.
 6. Check the service, the applied limits and the folders. The startup log shows
    `mailbox limits: max_mailbox_bytes=5368709120 max_messages_per_mailbox=10000`:
 
    ```
-   systemctl status kestral-server
-   sudo journalctl -u kestral-server -n 20 --no-pager
+   systemctl status kestrel-server
+   sudo journalctl -u kestrel-server -n 20 --no-pager
    ls -ld /kestrel/server /kestrel/mailbox
    ```

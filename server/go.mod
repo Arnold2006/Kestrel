@@ -1,3 +1,3 @@
-module kestral/server
+module kestrel/server
 
 go 1.22
