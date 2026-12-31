@@ -20,6 +20,7 @@ public sealed class FetchedPacket
 /// <summary>Client for the Kestrel Server API v1.</summary>
 public sealed class RelayClient : IDisposable
 {
+    public const string PriorityHeader = "X-Kestrel-Priority";
     private readonly HttpClient _http;
     private readonly string _baseUrl;
 
@@ -124,10 +125,15 @@ public sealed class RelayClient : IDisposable
         await Check(resp, ct).ConfigureAwait(false);
     }
 
-    public async Task DepositAsync(string mailboxId, byte[] packet, CancellationToken ct = default)
+    public Task DepositAsync(string mailboxId, byte[] packet, CancellationToken ct = default) =>
+        DepositAsync(mailboxId, packet, false, ct);
+
+    /// <summary>Deposit one packet. The server fetches a high-priority packet before normal packets.</summary>
+    public async Task DepositAsync(string mailboxId, byte[] packet, bool highPriority, CancellationToken ct = default)
     {
         using var content = new ByteArrayContent(packet);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        if (highPriority) content.Headers.TryAddWithoutValidation(PriorityHeader, "high");
         using var resp = await _http.PostAsync($"{_baseUrl}/v1/mailboxes/{mailboxId}/messages", content, ct).ConfigureAwait(false);
         await Check(resp, ct).ConfigureAwait(false);
     }
@@ -136,6 +142,8 @@ public sealed class RelayClient : IDisposable
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/v1/mailboxes/{mailboxId}/messages");
         req.Headers.TryAddWithoutValidation("X-Kestrel-Read-Key", readKeyHex);
+        // Ask the server to send high-priority packets first. Older servers ignore this header.
+        req.Headers.TryAddWithoutValidation(PriorityHeader, "high");
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         var bytes = await Check(resp, ct).ConfigureAwait(false);
         var doc = JsonSerializer.Deserialize<FetchResponse>(bytes, JsonOpts);

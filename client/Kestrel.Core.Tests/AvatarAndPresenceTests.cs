@@ -131,6 +131,7 @@ public class ProfileAvatarTests
         bobInAlice.ProfilePending = true;
         Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
         Assert.False(bobInAlice.ProfilePending);
+        Assert.Equal(new[] { true }, relay.DepositPriority);
 
         // Bob's mailbox gets the profile picture, but no chat message.
         var got = await bob.Messenger.ReceiveAsync();

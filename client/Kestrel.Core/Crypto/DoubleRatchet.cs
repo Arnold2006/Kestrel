@@ -81,7 +81,9 @@ public readonly struct RatchetHeader
 public static class DoubleRatchet
 {
     private const string RootInfo = "KestrelRatchetRK1";
-    private const int MaxSkip = 1000;
+    // A high-priority message can arrive before a full mailbox of file chunks.
+    // The default server mailbox holds 10,000 packets, so keep room to skip a full queue.
+    private const int MaxSkip = 10500;
 
     /// <summary>Initiator: x3dh secret plus the responder's signed prekey public key.</summary>
     public static RatchetState InitInitiator(X3dhResult x3dh, byte[] responderSignedPreKeyPublic)

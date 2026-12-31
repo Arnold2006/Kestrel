@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	readKeyHeader = "X-Kestrel-Read-Key"
-	onlineWindow  = 120 * time.Second
-	maxCreateBody = 1024
+	readKeyHeader  = "X-Kestrel-Read-Key"
+	priorityHeader = "X-Kestrel-Priority"
+	onlineWindow   = 120 * time.Second
+	maxCreateBody  = 1024
 )
 
 type Server struct {
@@ -142,7 +143,8 @@ func (s *Server) handleDeposit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cannot read body")
 		return
 	}
-	created, err := s.store.Deposit(id, data)
+	highPriority := strings.EqualFold(strings.TrimSpace(r.Header.Get(priorityHeader)), "high")
+	created, err := s.store.DepositWithPriority(id, data, highPriority)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -161,7 +163,8 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "bad read key")
 		return
 	}
-	msgs, err := s.store.Fetch(id, key)
+	prioritize := strings.EqualFold(strings.TrimSpace(r.Header.Get(priorityHeader)), "high")
+	msgs, err := s.store.FetchWithPriority(id, key, prioritize)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

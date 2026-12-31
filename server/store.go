@@ -30,7 +30,11 @@ const (
 	authFile           = "read_key.sha256"
 	heartbeatFile      = "heartbeat"
 	msgPrefix          = "m-"
+	highPrefix         = "h-"
 	fetchBatchMessages = 8
+	// Space kept free for text and control packets when normal file chunks fill a mailbox.
+	priorityReserveMessages = 500
+	priorityReserveBytes    = 8 << 20
 )
 
 type Message struct {
@@ -41,14 +45,55 @@ type Message struct {
 // Store keeps opaque messages in one folder per mailbox directly under dir.
 // The server only stores a SHA-256 hash of each mailbox read key.
 type Store struct {
-	dir         string
-	ttl         time.Duration
-	maxMessages int
-	maxBytes    int64
-	maxPacket   int64
-	now         func() time.Time
+	dir               string
+	ttl               time.Duration
+	maxMessages       int
+	maxBytes          int64
+	normalMaxMessages int
+	normalMaxBytes    int64
+	maxPacket         int64
+	now               func() time.Time
 
 	mu sync.Mutex
+}
+
+// normalMailboxLimits leaves a small reserve inside the mailbox limits for
+// high-priority messages. Normal file chunks cannot use this reserve.
+func normalMailboxLimits(maxMessages int, maxBytes int64) (int, int64) {
+	normalMessages := maxMessages
+	if maxMessages >= 10 {
+		reserve := priorityReserveMessages
+		if reserve > maxMessages/10 {
+			reserve = maxMessages / 10
+		}
+		normalMessages = maxMessages - reserve
+	}
+	normalBytes := maxBytes
+	if maxBytes >= 1<<20 {
+		reserve := int64(priorityReserveBytes)
+		if reserve > maxBytes/10 {
+			reserve = maxBytes / 10
+		}
+		normalBytes = maxBytes - reserve
+	}
+	if normalMessages < 1 {
+		normalMessages = maxMessages
+	}
+	if normalBytes < 1 {
+		normalBytes = maxBytes
+	}
+	return normalMessages, normalBytes
+}
+
+func isMessageName(name string) bool {
+	return strings.HasPrefix(name, msgPrefix) || strings.HasPrefix(name, highPrefix)
+}
+
+func messageSortKey(name string) string {
+	if len(name) > 2 && isMessageName(name) {
+		return name[2:]
+	}
+	return name
 }
 
 func NewStore(dir string, ttl time.Duration, maxMessages int, maxBytes int64) (*Store, error) {
@@ -59,12 +104,15 @@ func NewStore(dir string, ttl time.Duration, maxMessages int, maxBytes int64) (*
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	normalMessages, normalBytes := normalMailboxLimits(maxMessages, maxBytes)
 	return &Store{
-		dir:         dir,
-		ttl:         ttl,
-		maxMessages: maxMessages,
-		maxBytes:    maxBytes,
-		now:         time.Now,
+		dir:               dir,
+		ttl:               ttl,
+		maxMessages:       maxMessages,
+		maxBytes:          maxBytes,
+		normalMaxMessages: normalMessages,
+		normalMaxBytes:    normalBytes,
+		now:               time.Now,
 	}, nil
 }
 
@@ -137,8 +185,14 @@ func (s *Store) checkAuth(id string, readKey []byte) error {
 	return nil
 }
 
-// Deposit stores one opaque packet. Anyone who knows the mailbox ID may deposit.
+// Deposit stores one opaque normal-priority packet. Anyone who knows the mailbox ID may deposit.
 func (s *Store) Deposit(id string, data []byte) (time.Time, error) {
+	return s.DepositWithPriority(id, data, false)
+}
+
+// DepositWithPriority stores one opaque packet. High-priority packets can use
+// the mailbox reserve that normal file chunks cannot use.
+func (s *Store) DepositWithPriority(id string, data []byte, highPriority bool) (time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.mailboxExists(id) {
@@ -159,7 +213,7 @@ func (s *Store) Deposit(id string, data []byte) (time.Time, error) {
 	count := 0
 	var total int64
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), msgPrefix) {
+		if !isMessageName(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
@@ -173,22 +227,39 @@ func (s *Store) Deposit(id string, data []byte) (time.Time, error) {
 		count++
 		total += info.Size()
 	}
-	if count >= s.maxMessages || total+int64(len(data)) > s.maxBytes {
+	limitMessages := s.normalMaxMessages
+	limitBytes := s.normalMaxBytes
+	if highPriority {
+		limitMessages = s.maxMessages
+		limitBytes = s.maxBytes
+	}
+	if count >= limitMessages || total+int64(len(data)) > limitBytes {
 		return time.Time{}, errFull
 	}
 	var r [4]byte
 	if _, err := rand.Read(r[:]); err != nil {
 		return time.Time{}, err
 	}
-	name := fmt.Sprintf("%s%d-%s.bin", msgPrefix, now.UnixNano(), hex.EncodeToString(r[:]))
+	prefix := msgPrefix
+	if highPriority {
+		prefix = highPrefix
+	}
+	name := fmt.Sprintf("%s%d-%s.bin", prefix, now.UnixNano(), hex.EncodeToString(r[:]))
 	if err := writeFileAtomic(filepath.Join(dir, name), data); err != nil {
 		return time.Time{}, err
 	}
 	return now, nil
 }
 
-// Fetch returns all unexpired messages for a mailbox and deletes them.
+// Fetch returns all unexpired messages in arrival order and deletes them.
 func (s *Store) Fetch(id string, readKey []byte) ([]Message, error) {
+	return s.FetchWithPriority(id, readKey, false)
+}
+
+// FetchWithPriority returns all unexpired messages for a mailbox and deletes
+// them. With prioritize set, high-priority packets come first. Without it,
+// packets keep arrival order so older clients stay compatible.
+func (s *Store) FetchWithPriority(id string, readKey []byte, prioritize bool) ([]Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.mailboxExists(id) {
@@ -203,10 +274,20 @@ func (s *Store) Fetch(id string, readKey []byte) ([]Message, error) {
 		return nil, err
 	}
 	now := s.now()
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	sort.Slice(entries, func(i, j int) bool {
+		ni, nj := entries[i].Name(), entries[j].Name()
+		if prioritize {
+			hi := strings.HasPrefix(ni, highPrefix)
+			hj := strings.HasPrefix(nj, highPrefix)
+			if hi != hj {
+				return hi
+			}
+		}
+		return messageSortKey(ni) < messageSortKey(nj)
+	})
 	out := []Message{}
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), msgPrefix) {
+		if !isMessageName(e.Name()) {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
@@ -286,7 +367,7 @@ func (s *Store) Cleanup() {
 			continue
 		}
 		for _, e := range entries {
-			if !strings.HasPrefix(e.Name(), msgPrefix) {
+			if !isMessageName(e.Name()) {
 				continue
 			}
 			info, err := e.Info()

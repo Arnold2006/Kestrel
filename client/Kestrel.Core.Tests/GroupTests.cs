@@ -107,6 +107,7 @@ public class GroupTests
 
             var group = alice.Messenger.CreateGroup("Friends", new[] { bobInAlice, caraInAlice });
             Assert.Equal(2, await alice.Messenger.SendPendingGroupInvitesAsync());
+            Assert.Equal(new[] { true, true }, relay.DepositPriority);
 
             var bobGot = await bob.Messenger.ReceiveAsync();
             var caraGot = await cara.Messenger.ReceiveAsync();
@@ -211,7 +212,9 @@ public class GroupTests
         Assert.False(s.Bob.Store.Contacts.Single(c => c.UserId == s.Alice.Account.UserId).GroupOnly);
 
         // Alice writes to the group. Bob and Cara each get one sealed copy.
+        s.Relay.DepositPriority.Clear();
         var result = await s.Alice.Messenger.SendGroupTextAsync(aliceGroup, "Hi all");
+        Assert.Equal(new[] { true, true }, s.Relay.DepositPriority);
         Assert.Equal(2, result.Sent);
         Assert.Equal(2, result.Total);
         Assert.True(result.Message.FromMe);
@@ -621,7 +624,9 @@ public class GroupTests
         Assert.Empty(bob.Store.Groups);
         Assert.Contains(group.Id, bob.Store.BlockedGroupIds);
         Assert.Single(bob.Store.PendingGroupLeaves);
+        relay.DepositPriority.Clear();
         Assert.Equal(2, await bob.Messenger.SendPendingGroupLeavesAsync());
+        Assert.Equal(new[] { true, true }, relay.DepositPriority);
         Assert.Empty(bob.Store.PendingGroupLeaves);
 
         var aliceGot = await alice.Messenger.ReceiveAsync();

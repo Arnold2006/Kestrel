@@ -244,6 +244,77 @@ public static class MediaTypes
     }
 }
 
+/// <summary>One local file that passed the checks for sending.</summary>
+public sealed record SelectedMediaFile(string Path, string FileName, long Size, string Kind, string Mime);
+
+/// <summary>Checks a file picker selection before any file is sent.</summary>
+public static class MediaSelection
+{
+    /// <summary>Check one file name and size against the media limits.</summary>
+    public static bool TryCheckFile(string? fileName, long length, out MediaTypeInfo info, out string error)
+    {
+        info = new MediaTypeInfo("", "");
+        error = "";
+        if (string.IsNullOrWhiteSpace(fileName))
+            return FailFile(out info, out error, "Kestrel cannot read a file with no name.");
+        var name = SafeName(fileName);
+        if (!MediaTypes.TryGet(name, out info))
+            return FailFile(out info, out error,
+                $"\"{name}\" is not a supported file type. Use a common image, video, ZIP or RAR file, or a split part such as name.zip.001.");
+        if (length < 0)
+            return FailFile(out info, out error, $"Kestrel cannot read \"{name}\".");
+        if (length == 0)
+            return FailFile(out info, out error, $"\"{name}\" is empty.");
+        if (length > MediaLimits.MaxMediaBytes)
+            return FailFile(out info, out error,
+                $"\"{name}\" is too large. Use a file up to {MediaLimits.MaxMediaMegabytes} MB.");
+        return true;
+    }
+
+    /// <summary>Check every chosen file. If one file is bad, no file is accepted.</summary>
+    public static bool TryCheck(IReadOnlyList<string>? paths, out List<SelectedMediaFile> files, out string error)
+    {
+        files = new List<SelectedMediaFile>();
+        error = "";
+        if (paths is null || paths.Count == 0)
+            return Fail(out files, out error, "No files were selected.");
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return Fail(out files, out error, "Kestrel cannot read a file with no path.");
+            FileInfo fileInfo;
+            try { fileInfo = new FileInfo(path); }
+            catch { return Fail(out files, out error, $"Kestrel cannot read \"{SafeName(path)}\"."); }
+            if (!fileInfo.Exists)
+                return Fail(out files, out error, $"\"{SafeName(path)}\" does not exist.");
+            if (!TryCheckFile(fileInfo.Name, fileInfo.Length, out var info, out var fileError))
+                return Fail(out files, out error, fileError);
+            files.Add(new SelectedMediaFile(path, fileInfo.Name, fileInfo.Length, info.Kind, info.Mime));
+        }
+        return true;
+    }
+
+    private static string SafeName(string? path)
+    {
+        try { return MediaTypes.CleanFileName(Path.GetFileName(path)); }
+        catch { return "file"; }
+    }
+
+    private static bool Fail(out List<SelectedMediaFile> files, out string error, string message)
+    {
+        files = new List<SelectedMediaFile>();
+        error = message;
+        return false;
+    }
+
+    private static bool FailFile(out MediaTypeInfo info, out string error, string message)
+    {
+        info = new MediaTypeInfo("", "");
+        error = message;
+        return false;
+    }
+}
+
 public static class MediaLimits
 {
     /// <summary>Largest file, in whole megabytes, that a user can send in one message.</summary>

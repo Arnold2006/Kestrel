@@ -46,6 +46,45 @@ public sealed class ReceiveResult
 /// <summary>Result of one group text send: how many members got it.</summary>
 public sealed record GroupSendResult(ChatMessage Message, int Sent, int Total);
 
+/// <summary>Step of a multi-file media send.</summary>
+public enum MediaBatchStage
+{
+    Preparing,
+    Sending,
+    Waiting,
+    FileSent,
+}
+
+/// <summary>Progress of a multi-file media send for one file.</summary>
+public sealed record MediaBatchProgress(
+    MediaBatchStage Stage,
+    int FileIndex,
+    int FileCount,
+    string FileName,
+    string Kind,
+    int Chunk = 0,
+    int Chunks = 0,
+    int SentMembers = 0,
+    int TotalMembers = 0,
+    bool IsGroup = false);
+
+/// <summary>Result of a multi-file media send.</summary>
+public sealed class MediaBatchResult
+{
+    public int TotalFiles { get; init; }
+    public int SentFiles { get; init; }
+    /// <summary>Index of the file that failed, or -1 when no file failed.</summary>
+    public int FailedIndex { get; init; } = -1;
+    public string FailedFileName { get; init; } = "";
+    public string Error { get; init; } = "";
+    /// <summary>True when the send stopped because the session ended.</summary>
+    public bool Stopped { get; init; }
+    public bool GroupIncomplete { get; init; }
+    /// <summary>Worst member count across the group files that were sent.</summary>
+    public int WorstGroupSentMembers { get; init; }
+    public int GroupMembersTotal { get; init; }
+}
+
 /// <summary>Online state and last heartbeat time of one contact.</summary>
 public sealed record ContactPresence(bool Online, long? LastSeen);
 
@@ -170,7 +209,7 @@ public sealed class Messenger
         await EnsureContactRequestAsync(contact, ct).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var envelope = Protocol.EncodeEnvelope(new ChatEnvelope { Type = "text", Body = text, Timestamp = now });
-        await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+        await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
         contact.Messages.Add(new ChatMessage { FromMe = true, Text = text, Timestamp = now });
         _save();
     }
@@ -450,6 +489,146 @@ public sealed class Messenger
         }
     }
 
+    /// <summary>
+    /// Send several chosen image, video or archive files one after another.
+    /// Each file is saved encrypted and sent as its own message. If one file
+    /// fails, the files before it stay sent and the batch stops. The progress
+    /// callback runs on the calling thread. <paramref name="runLocked"/> runs
+    /// one network step under the caller's send lock.
+    /// </summary>
+    public async Task<MediaBatchResult> SendMediaFilesAsync(
+        Contact? contact, Group? group, IReadOnlyList<SelectedMediaFile> files,
+        Func<Func<Task>, Task> runLocked,
+        Func<bool>? canContinue = null,
+        Action<MediaBatchProgress>? progress = null,
+        Func<TimeSpan, Task>? delay = null,
+        Action<string>? transferStarted = null,
+        Action<string>? transferFinished = null,
+        CancellationToken ct = default)
+    {
+        if (contact is null && group is null) throw new ArgumentException("Choose a contact or a group.");
+        if (files is null) throw new ArgumentNullException(nameof(files));
+        if (runLocked is null) throw new ArgumentNullException(nameof(runLocked));
+        canContinue ??= () => true;
+        delay ??= span => Task.Delay(span, ct);
+        var totalFiles = files.Count;
+        var sentFiles = 0;
+        var groupIncomplete = false;
+        var worstGroupSent = int.MaxValue;
+        var groupMembersTotal = 0;
+
+        MediaBatchResult Stopped() => new()
+        {
+            TotalFiles = totalFiles,
+            SentFiles = sentFiles,
+            Stopped = true,
+            GroupIncomplete = groupIncomplete,
+            WorstGroupSentMembers = worstGroupSent == int.MaxValue ? 0 : worstGroupSent,
+            GroupMembersTotal = groupMembersTotal,
+        };
+        MediaBatchResult Failed(int index, string fileName, string error) => new()
+        {
+            TotalFiles = totalFiles,
+            SentFiles = sentFiles,
+            FailedIndex = index,
+            FailedFileName = fileName,
+            Error = error,
+            GroupIncomplete = groupIncomplete,
+            WorstGroupSentMembers = worstGroupSent == int.MaxValue ? 0 : worstGroupSent,
+            GroupMembersTotal = groupMembersTotal,
+        };
+
+        for (var index = 0; index < totalFiles; index++)
+        {
+            if (!canContinue()) return Stopped();
+            var file = files[index];
+            var isGroup = group is not null;
+            OutgoingMedia? transfer = null;
+            var sent = false;
+            try
+            {
+                progress?.Invoke(new MediaBatchProgress(MediaBatchStage.Preparing, index, totalFiles,
+                    file.FileName, file.Kind, IsGroup: isGroup));
+                var bytes = await File.ReadAllBytesAsync(file.Path, ct);
+                // Seal the file and prepare the transfer off the UI thread.
+                transfer = await Task.Run(() => group is not null
+                    ? PrepareGroupMedia(group, bytes, file.Kind, file.FileName, file.Mime, "")
+                    : PrepareMedia(contact!, bytes, file.Kind, file.FileName, file.Mime, ""), ct);
+                transferStarted?.Invoke(transfer.MediaId);
+                var total = transfer.TotalChunks;
+                while (transfer.SentChunks < total)
+                {
+                    if (!canContinue()) return Stopped();
+                    var mailboxFull = false;
+                    await runLocked(async () =>
+                    {
+                        if (!canContinue()) return;
+                        try
+                        {
+                            if (group is not null) await SendNextGroupMediaChunkAsync(transfer);
+                            else await SendNextMediaChunkAsync(transfer);
+                        }
+                        catch (RelayException ex) when (ex.StatusCode == 507)
+                        {
+                            // The receiver mailbox is full. Release the lock and wait for it to drain.
+                            mailboxFull = true;
+                        }
+                    });
+                    if (!canContinue()) return Stopped();
+                    if (mailboxFull)
+                    {
+                        progress?.Invoke(new MediaBatchProgress(MediaBatchStage.Waiting, index, totalFiles,
+                            file.FileName, file.Kind, transfer.SentChunks, total,
+                            transfer.SentMembers, transfer.TotalMembers, isGroup));
+                        await delay(TimeSpan.FromSeconds(MediaLimits.MailboxFullRetrySeconds));
+                        continue;
+                    }
+                    progress?.Invoke(new MediaBatchProgress(MediaBatchStage.Sending, index, totalFiles,
+                        file.FileName, file.Kind, transfer.SentChunks, total,
+                        transfer.SentMembers, transfer.TotalMembers, isGroup));
+                    await Task.Yield();
+                }
+                if (!canContinue()) return Stopped();
+                sent = true;
+                sentFiles++;
+                if (group is not null)
+                {
+                    groupMembersTotal = Math.Max(groupMembersTotal, transfer.TotalMembers);
+                    worstGroupSent = Math.Min(worstGroupSent, transfer.SentMembers);
+                    if (transfer.SentMembers < transfer.TotalMembers) groupIncomplete = true;
+                }
+                progress?.Invoke(new MediaBatchProgress(MediaBatchStage.FileSent, index, totalFiles,
+                    file.FileName, file.Kind, total, total,
+                    transfer.SentMembers, transfer.TotalMembers, isGroup));
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return Stopped();
+            }
+            catch (Exception ex)
+            {
+                return Failed(index, file.FileName, ex.Message);
+            }
+            finally
+            {
+                if (transfer is not null)
+                {
+                    transferFinished?.Invoke(transfer.MediaId);
+                    if (!sent) CancelMedia(transfer);
+                }
+            }
+        }
+
+        return new MediaBatchResult
+        {
+            TotalFiles = totalFiles,
+            SentFiles = sentFiles,
+            GroupIncomplete = groupIncomplete,
+            WorstGroupSentMembers = worstGroupSent == int.MaxValue ? 0 : worstGroupSent,
+            GroupMembersTotal = groupMembersTotal,
+        };
+    }
+
     /// <summary>Make a new local group with contacts from your list. Invites go out with
     /// <see cref="SendPendingGroupInvitesAsync"/>.</summary>
     public Group CreateGroup(string name, IReadOnlyList<Contact> members)
@@ -493,7 +672,7 @@ public sealed class Messenger
                 if (IsPendingInvite(group, member.UserId))
                     await SendGroupInviteAsync(group, member, ct).ConfigureAwait(false);
                 var contact = GetOrCreateGroupPeer(member);
-                await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+                await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
                 sent++;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -544,7 +723,7 @@ public sealed class Messenger
             GroupName = group.Name,
             GroupMembers = group.Members.ToList(),
         });
-        await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+        await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
         group.PendingInvites.RemoveAll(x => string.Equals(x, userId, StringComparison.OrdinalIgnoreCase));
         _save();
         return true;
@@ -627,7 +806,7 @@ public sealed class Messenger
                         GroupId = notice.GroupId,
                         Timestamp = now.ToUnixTimeSeconds(),
                     });
-                    await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+                    await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
                     notice.Members.RemoveAll(m => string.Equals(m.UserId, member.UserId, StringComparison.OrdinalIgnoreCase));
                     _save();
                     sent++;
@@ -684,7 +863,7 @@ public sealed class Messenger
         // Use a temporary session. The normal chat session starts with the
         // first text or media message.
         var packet = EncryptNewSession(contact, envelope, out _);
-        await _relay.DepositAsync(contact.MailboxId, packet, ct).ConfigureAwait(false);
+        await _relay.DepositAsync(contact.MailboxId, packet, true, ct).ConfigureAwait(false);
 
         contact.ContactRequestPending = false;
         _save();
@@ -762,7 +941,7 @@ public sealed class Messenger
             AvatarId = avatarId,
             Avatar = avatar,
         });
-        await EncryptAndDepositAsync(contact, envelope, ct).ConfigureAwait(false);
+        await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
         contact.ProfilePending = false;
         _save();
         return true;
@@ -841,12 +1020,15 @@ public sealed class Messenger
         return Protocol.BuildPreKeyPacket(x3dh, ratchetPacket);
     }
 
-    private async Task EncryptAndDepositAsync(Contact contact, byte[] envelope, CancellationToken ct)
+    private async Task EncryptAndDepositAsync(Contact contact, byte[] envelope, CancellationToken ct,
+        bool highPriority = false)
     {
         RatchetState next;
         byte[] packet;
         if (contact.Ratchet is null)
         {
+            // The first packet of a new session must go before later high-priority text.
+            highPriority = true;
             packet = EncryptNewSession(contact, envelope, out next);
         }
         else
@@ -856,7 +1038,7 @@ public sealed class Messenger
             packet = Protocol.BuildMessagePacket(ratchetPacket);
         }
 
-        await _relay.DepositAsync(contact.MailboxId, packet, ct).ConfigureAwait(false);
+        await _relay.DepositAsync(contact.MailboxId, packet, highPriority, ct).ConfigureAwait(false);
         // Keep the new ratchet state only after the relay has the packet.
         contact.Ratchet = next;
     }

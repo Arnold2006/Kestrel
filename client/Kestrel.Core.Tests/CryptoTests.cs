@@ -270,6 +270,46 @@ public class DoubleRatchetTests
         Assert.Equal("good", Unpad(pt));
     }
 
+    [Fact]
+    public void HighPriorityMessageAfterFullMailboxQueueDecrypts()
+    {
+        var (alice, bob) = Handshake();
+        // The last packet skips 10,000 queued packets, like a full default mailbox.
+        const int count = 10001;
+        byte[] first = Array.Empty<byte>(), middle = Array.Empty<byte>(), last = Array.Empty<byte>();
+        for (int i = 0; i < count; i++)
+        {
+            (alice, var p) = DoubleRatchet.Encrypt(alice, Pad($"m{i}"));
+            if (i == 0) first = p;
+            if (i == count / 2) middle = p;
+            last = p;
+        }
+
+        // The last message arrives first, ahead of the other packets.
+        (bob, var pt) = DoubleRatchet.Decrypt(bob, last);
+        Assert.Equal($"m{count - 1}", Unpad(pt));
+
+        // The skipped packets still decrypt later.
+        (bob, var firstPt) = DoubleRatchet.Decrypt(bob, first);
+        Assert.Equal("m0", Unpad(firstPt));
+        (bob, var middlePt) = DoubleRatchet.Decrypt(bob, middle);
+        Assert.Equal($"m{count / 2}", Unpad(middlePt));
+    }
+
+    [Fact]
+    public void MessageBeyondSkipLimitIsRejected()
+    {
+        var (alice, bob) = Handshake();
+        // 10,502 packets: the last skips 10,501 keys, one more than MaxSkip.
+        const int count = 10502;
+        byte[] last = Array.Empty<byte>();
+        for (int i = 0; i < count; i++)
+        {
+            (alice, last) = DoubleRatchet.Encrypt(alice, Pad($"m{i}"));
+        }
+        Assert.Throws<KestrelCryptoException>(() => DoubleRatchet.Decrypt(bob, last));
+    }
+
     private static byte[] Pad(string s) => Padding.Pad(System.Text.Encoding.UTF8.GetBytes(s));
     private static string Unpad(byte[] b) => System.Text.Encoding.UTF8.GetString(Padding.Unpad(b));
 }

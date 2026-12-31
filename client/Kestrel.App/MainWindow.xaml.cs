@@ -168,6 +168,7 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, ImageSource?> _previewCache = new();
     private readonly Dictionary<string, ImageSource?> _avatarCache = new();
     private readonly HashSet<string> _activeMediaIds = new(StringComparer.OrdinalIgnoreCase);
+    private bool _mediaBatchActive;
     private readonly ObservableCollection<ContactItem> _contacts = new();
     private readonly ObservableCollection<GroupItem> _groups = new();
     private readonly ObservableCollection<InviteItem> _invites = new();
@@ -1060,7 +1061,7 @@ public partial class MainWindow : Window
         var can = _selected is not null || _selectedGroup is not null;
         InputBox.IsEnabled = can;
         SendButton.IsEnabled = can;
-        MediaButton.IsEnabled = can;
+        MediaButton.IsEnabled = can && !_mediaBatchActive;
     }
 
     private void UpdateEmptyHint()
@@ -1330,127 +1331,128 @@ public partial class MainWindow : Window
 
     private async void MediaButton_Click(object sender, RoutedEventArgs e)
     {
-        if ((_selected is null && _selectedGroup is null) || _messenger is null || _mediaStore is null) return;
+        if ((_selected is null && _selectedGroup is null) || _messenger is null || _mediaStore is null || _mediaBatchActive) return;
         var splitParts = MediaTypes.SplitPartPickerPatterns;
         var dlg = new OpenFileDialog
         {
-            Title = "Send image, video, ZIP or RAR file, including split parts",
+            Title = "Send one or more images, videos, ZIP or RAR files, including split parts",
             Filter = "Images, videos and files|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi;*.zip;*.rar;" + splitParts + "|" +
                      "Images|*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.tif;*.tiff|" +
                      "Videos|*.mp4;*.m4v;*.mov;*.wmv;*.webm;*.mkv;*.avi|" +
                      "ZIP and RAR files, including split parts|*.zip;*.rar;" + splitParts,
             CheckFileExists = true,
-            Multiselect = false,
+            Multiselect = true,
         };
         if (dlg.ShowDialog(this) != true) return;
-        var path = dlg.FileName;
-        if (!MediaTypes.TryGet(Path.GetFileName(path), out var info))
+        if (!MediaSelection.TryCheck(dlg.FileNames, out var selectedFiles, out var selectionError))
         {
-            StatusText.Text = "This file type is not supported. Use a common image, video, ZIP or RAR file. Split archive parts such as name.zip.001 also work.";
+            StatusText.Text = "No files were sent. " + selectionError;
             return;
         }
-        FileInfo fileInfo;
-        try { fileInfo = new FileInfo(path); }
-        catch
-        {
-            StatusText.Text = "Kestrel cannot read this file.";
-            return;
-        }
-        if (!fileInfo.Exists)
-        {
-            StatusText.Text = "The file does not exist.";
-            return;
-        }
-        if (fileInfo.Length == 0)
-        {
-            StatusText.Text = "The file is empty.";
-            return;
-        }
-        if (fileInfo.Length > MediaLimits.MaxMediaBytes)
-        {
-            StatusText.Text = $"The file is too large. Use a file up to {MediaLimits.MaxMediaMegabytes} MB.";
-            return;
-        }
-
         var contact = _selected;
         var group = _selectedGroup;
         var messenger = _messenger;
-        var kind = info.Kind;
-        var kindText = MediaTypes.DisplayName(kind);
-        var fileName = fileInfo.Name;
-        var mime = info.Mime;
-        OutgoingMedia? transfer = null;
-        var sent = false;
+        _mediaBatchActive = true;
+        UpdateComposerState();
+        MediaBatchResult result;
         try
         {
-            var bytes = await File.ReadAllBytesAsync(path);
-            // Seal the file and prepare the transfer off the UI thread.
-            transfer = await Task.Run(() => group is not null
-                ? messenger.PrepareGroupMedia(group, bytes, kind, fileName, mime, "")
-                : messenger.PrepareMedia(contact!, bytes, kind, fileName, mime, ""));
-            lock (_activeMediaIds) _activeMediaIds.Add(transfer.MediaId);
-            var total = transfer.TotalChunks;
-            while (transfer.SentChunks < total)
-            {
-                // Stop when the user locked or logged in again during a wait.
-                if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
-                var mailboxFull = false;
-                // Take the send lock for one chunk only, then let other sends go.
-                await _netLock.WaitAsync();
-                try
+            result = await messenger.SendMediaFilesAsync(
+                contact, group, selectedFiles,
+                runLocked: async action =>
                 {
-                    if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
+                    await _netLock.WaitAsync();
                     try
                     {
-                        if (group is not null) await messenger.SendNextGroupMediaChunkAsync(transfer);
-                        else await messenger.SendNextMediaChunkAsync(transfer);
+                        if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
+                        await action();
                     }
-                    catch (RelayException ex) when (ex.StatusCode == 507)
+                    finally
                     {
-                        // The receiver mailbox is full. Release the lock and wait for it to drain.
-                        mailboxFull = true;
+                        _netLock.Release();
                     }
-                }
-                finally
-                {
-                    _netLock.Release();
-                }
-                if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
-                if (mailboxFull)
-                {
-                    if (MainPanel.Visibility == Visibility.Visible)
-                        StatusText.Text = (group is not null
-                            ? "Waiting for group members… "
-                            : "Waiting for the other person… ") + $"{transfer.SentChunks}/{total}";
-                    await Task.Delay(TimeSpan.FromSeconds(MediaLimits.MailboxFullRetrySeconds));
-                    continue;
-                }
-                if (MainPanel.Visibility == Visibility.Visible)
-                    StatusText.Text = $"Sending {kindText.ToLowerInvariant()}… {transfer.SentChunks}/{total}";
-                await Task.Yield();
-            }
-            if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
-            RefreshMessages();
-            if (group is not null)
-                StatusText.Text = transfer.SentMembers == transfer.TotalMembers
-                    ? kindText + " sent to the group."
-                    : $"{kindText} sent to {transfer.SentMembers} of {transfer.TotalMembers} members.";
-            else
-                StatusText.Text = kindText + " sent.";
-            sent = true;
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = kindText + " not sent: " + ex.Message;
+                },
+                canContinue: () => _store is not null && ReferenceEquals(_messenger, messenger),
+                progress: MediaBatchProgressShown,
+                transferStarted: mediaId => { lock (_activeMediaIds) _activeMediaIds.Add(mediaId); },
+                transferFinished: mediaId => { lock (_activeMediaIds) _activeMediaIds.Remove(mediaId); });
         }
         finally
         {
-            if (transfer is not null)
-            {
-                lock (_activeMediaIds) _activeMediaIds.Remove(transfer.MediaId);
-                if (!sent) messenger.CancelMedia(transfer);
-            }
+            _mediaBatchActive = false;
+            UpdateComposerState();
         }
+        if (result.Stopped) return;
+        if (result.FailedIndex >= 0)
+        {
+            StatusText.Text = MediaBatchFailureText(result, selectedFiles);
+            return;
+        }
+        StatusText.Text = MediaBatchDoneText(result, group is not null, selectedFiles[0].Kind);
+    }
+
+    private void MediaBatchProgressShown(MediaBatchProgress progress)
+    {
+        if (progress.Stage == MediaBatchStage.FileSent)
+        {
+            if (!_closing) RefreshMessages();
+            return;
+        }
+        if (MainPanel.Visibility != Visibility.Visible) return;
+        var text = MediaBatchStatusText(progress);
+        if (text.Length > 0) StatusText.Text = text;
+    }
+
+    private static string MediaBatchStatusText(MediaBatchProgress progress)
+    {
+        var kindText = MediaTypes.DisplayName(progress.Kind);
+        if (progress.FileCount > 1)
+        {
+            var current = $"file {progress.FileIndex + 1} of {progress.FileCount}: {progress.FileName}";
+            return progress.Stage switch
+            {
+                MediaBatchStage.Preparing => $"Preparing {current}…",
+                MediaBatchStage.Waiting => (progress.IsGroup
+                    ? "Waiting for group members… "
+                    : "Waiting for the other person… ") + current + $" {progress.Chunk}/{progress.Chunks}",
+                MediaBatchStage.Sending => $"Sending {current}… {progress.Chunk}/{progress.Chunks}",
+                _ => "",
+            };
+        }
+        return progress.Stage switch
+        {
+            MediaBatchStage.Waiting => (progress.IsGroup
+                ? "Waiting for group members… "
+                : "Waiting for the other person… ") + $"{progress.Chunk}/{progress.Chunks}",
+            MediaBatchStage.Sending => $"Sending {kindText.ToLowerInvariant()}… {progress.Chunk}/{progress.Chunks}",
+            _ => "",
+        };
+    }
+
+    private static string MediaBatchFailureText(MediaBatchResult result, IReadOnlyList<SelectedMediaFile> files)
+    {
+        var kindText = MediaTypes.DisplayName(files[result.FailedIndex].Kind);
+        if (result.TotalFiles == 1)
+            return kindText + " not sent: " + result.Error;
+        if (result.SentFiles == 0)
+            return $"No files were sent. {result.FailedFileName} could not be sent: {result.Error}";
+        return $"Sent {result.SentFiles} of {result.TotalFiles} files. {result.FailedFileName} could not be sent: {result.Error}";
+    }
+
+    private static string MediaBatchDoneText(MediaBatchResult result, bool isGroup, string singleKind)
+    {
+        if (result.TotalFiles == 1)
+        {
+            var kindText = MediaTypes.DisplayName(singleKind);
+            if (!isGroup) return kindText + " sent.";
+            return result.GroupIncomplete
+                ? $"{kindText} sent to {result.WorstGroupSentMembers} of {result.GroupMembersTotal} members."
+                : kindText + " sent to the group.";
+        }
+        if (!isGroup) return $"{result.TotalFiles} files sent.";
+        return result.GroupIncomplete
+            ? $"{result.TotalFiles} files sent to the group. At least one file reached only {result.WorstGroupSentMembers} of {result.GroupMembersTotal} members."
+            : $"{result.TotalFiles} files sent to the group.";
     }
 
     // ---------- Buttons ----------

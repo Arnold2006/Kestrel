@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Kestrel.Core.Net;
 
 namespace Kestrel.Core.Tests;
 
@@ -11,10 +12,16 @@ namespace Kestrel.Core.Tests;
 /// </summary>
 public sealed class FakeRelay : IDisposable
 {
+    private sealed class Packet
+    {
+        public bool High;
+        public byte[] Data = Array.Empty<byte>();
+    }
+
     private sealed class Mailbox
     {
         public string ReadKeyHash = "";
-        public List<byte[]> Messages = new();
+        public List<Packet> Packets = new();
         public long LastSeen;
     }
 
@@ -27,6 +34,8 @@ public sealed class FakeRelay : IDisposable
     /// <summary>When positive, a fetch returns this many messages at most, like the real server.</summary>
     public int FetchBatchSize = 0;
     public List<byte[]> Deposited = new();
+    /// <summary>High-priority flag for each packet in Deposited, in the same order.</summary>
+    public List<bool> DepositPriority = new();
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public string BaseUrl => $"http://127.0.0.1:{Port}";
@@ -153,10 +162,13 @@ public sealed class FakeRelay : IDisposable
                 if (body.Length == 0) return (400, Json(new { error = "empty message" }), "application/json");
                 if (body.Length > MaxPacketBytes)
                     return (413, Json(new { error = "message too big" }), "application/json");
-                if (MaxMessagesPerMailbox > 0 && box.Messages.Count >= MaxMessagesPerMailbox)
+                if (MaxMessagesPerMailbox > 0 && box.Packets.Count >= MaxMessagesPerMailbox)
                     return (507, Json(new { error = "mailbox is full" }), "application/json");
-                box.Messages.Add((byte[])body.Clone());
+                var highPriority = headers.TryGetValue(RelayClient.PriorityHeader, out var priority)
+                    && string.Equals(priority.Trim(), "high", StringComparison.OrdinalIgnoreCase);
+                box.Packets.Add(new Packet { High = highPriority, Data = (byte[])body.Clone() });
                 Deposited.Add((byte[])body.Clone());
+                DepositPriority.Add(highPriority);
                 return (201, Json(new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }), "application/json");
             }
 
@@ -164,13 +176,19 @@ public sealed class FakeRelay : IDisposable
             {
                 if (readKey is null || Hash(readKey) != box.ReadKeyHash)
                     return (401, Json(new { error = "bad read key" }), "application/json");
-                var batch = FetchBatchSize > 0
-                    ? box.Messages.Take(FetchBatchSize).ToList()
-                    : box.Messages.ToList();
-                if (FetchBatchSize > 0) box.Messages.RemoveRange(0, batch.Count);
-                else box.Messages.Clear();
-                var messages = batch
-                    .Select(m => new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), data = Convert.ToBase64String(m) })
+                var prioritize = headers.TryGetValue(RelayClient.PriorityHeader, out var priority)
+                    && string.Equals(priority.Trim(), "high", StringComparison.OrdinalIgnoreCase);
+                // New clients ask for high-priority packets first. Older clients keep
+                // arrival order. Take a copy before removing the selected packets.
+                var ordered = prioritize
+                    ? box.Packets.Where(p => p.High).Concat(box.Packets.Where(p => !p.High))
+                    : box.Packets;
+                var selected = FetchBatchSize > 0
+                    ? ordered.Take(FetchBatchSize).ToList()
+                    : ordered.ToList();
+                foreach (var packet in selected) box.Packets.Remove(packet);
+                var messages = selected
+                    .Select(p => new { created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), data = Convert.ToBase64String(p.Data) })
                     .ToList();
                 return (200, Json(new { messages }), "application/json");
             }

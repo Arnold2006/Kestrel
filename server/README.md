@@ -81,6 +81,32 @@ mailbox holds about seven 500 MB files. Packets also expire after 14 days by
 default (`message_ttl_days = 14`), so an offline user must log in within that
 time to receive them.
 
+## Message priority
+
+A deposit request with the header `X-Kestrel-Priority: high` stores a
+high-priority packet in a `h-...` file. Other deposits store a normal packet
+in an `m-...` file. The server counts both kinds for expiry, mailbox limits
+and cleanup.
+
+Normal packets can use up to the mailbox limits minus a reserve of 500
+packets and 8 MiB. High-priority packets can use the full limits, so text and
+control messages still fit when queued file chunks fill the normal space. On
+very small limits the reserve shrinks or is removed. When normal space is
+full, a normal deposit gets `507` and the sender retries later; a
+high-priority deposit can still enter the reserve.
+
+A fetch with `X-Kestrel-Priority: high` returns high-priority packets first,
+then normal packets in arrival order. A fetch without that header returns all
+packets in arrival order, as older servers did. This keeps older clients from
+receiving a priority packet ahead of more skipped file chunks than they can
+decrypt. The Kestrel client sends the header on fetch. It decrypts up to
+10,500 skipped packets, so a priority text can pass a large queued file.
+
+Keep `max_messages_per_mailbox` at 10000 with current clients. A high-priority
+text can arrive ahead of every queued packet from one sender, and a client
+cannot skip more than 10,500 packets. Do not raise the mailbox limit above
+that value until clients support a larger skip window.
+
 ## Update an installed server
 
 1. Build the new binary: `./build.sh amd64`.

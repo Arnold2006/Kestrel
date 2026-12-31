@@ -6,19 +6,23 @@ using Xunit;
 
 namespace Kestrel.Core.Tests;
 
-public class MediaStoreTests
+internal static class MediaTestDir
 {
-    private static string TempDir()
+    public static string New()
     {
         var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         return dir;
     }
+}
+
+public class MediaStoreTests
+{
 
     [Fact]
     public void MediaFileIsEncryptedInTheUserMediaFolder()
     {
-        var dir = TempDir();
+        var dir = MediaTestDir.New();
         try
         {
             var readKey = Bytes.BytesToHex(Bytes.Random(32));
@@ -51,7 +55,7 @@ public class MediaStoreTests
     [Fact]
     public void MissingMediaAndBadIdAreRejected()
     {
-        var dir = TempDir();
+        var dir = MediaTestDir.New();
         try
         {
             var store = new MediaStore(dir, Bytes.BytesToHex(Bytes.Random(32)));
@@ -129,6 +133,105 @@ public class MediaStoreTests
     }
 }
 
+public class MediaSelectionTests
+{
+
+    [Fact]
+    public void SeveralImagesPassTheChecksInOrder()
+    {
+        var dir = MediaTestDir.New();
+        try
+        {
+            var first = Path.Combine(dir, "first.jpg");
+            var second = Path.Combine(dir, "second.PNG");
+            var third = Path.Combine(dir, "clip.mp4");
+            File.WriteAllBytes(first, new byte[101]);
+            File.WriteAllBytes(second, new byte[202]);
+            File.WriteAllBytes(third, new byte[303]);
+
+            var ok = MediaSelection.TryCheck(new[] { first, second, third }, out var files, out var error);
+
+            Assert.True(ok, error);
+            Assert.Equal(3, files.Count);
+            Assert.Equal("first.jpg", files[0].FileName);
+            Assert.Equal(101, files[0].Size);
+            Assert.Equal("image", files[0].Kind);
+            Assert.Equal("image/jpeg", files[0].Mime);
+            Assert.Equal("second.PNG", files[1].FileName);
+            Assert.Equal("image/png", files[1].Mime);
+            Assert.Equal("clip.mp4", files[2].FileName);
+            Assert.Equal("video", files[2].Kind);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void OneBadFileRejectsTheWholeSelection()
+    {
+        var dir = MediaTestDir.New();
+        try
+        {
+            var good = Path.Combine(dir, "good.jpg");
+            var bad = Path.Combine(dir, "notes.exe");
+            var alsoGood = Path.Combine(dir, "also-good.png");
+            File.WriteAllBytes(good, new byte[10]);
+            File.WriteAllBytes(bad, new byte[10]);
+            File.WriteAllBytes(alsoGood, new byte[10]);
+
+            var ok = MediaSelection.TryCheck(new[] { good, bad, alsoGood }, out var files, out var error);
+
+            Assert.False(ok);
+            Assert.Empty(files);
+            Assert.Contains("notes.exe", error);
+            Assert.Contains("not a supported file type", error);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void FileChecksRejectBadTypeSizeAndEmpty()
+    {
+        Assert.False(MediaSelection.TryCheckFile("notes.exe", 10, out _, out var typeError));
+        Assert.Contains("notes.exe", typeError);
+        Assert.Contains("not a supported file type", typeError);
+
+        Assert.False(MediaSelection.TryCheckFile("empty.jpg", 0, out _, out var emptyError));
+        Assert.Contains("empty.jpg", emptyError);
+        Assert.Contains("is empty", emptyError);
+
+        Assert.False(MediaSelection.TryCheckFile("huge.jpg", MediaLimits.MaxMediaBytes + 1, out _, out var sizeError));
+        Assert.Contains("huge.jpg", sizeError);
+        Assert.Contains("too large", sizeError);
+
+        Assert.True(MediaSelection.TryCheckFile("small.PNG", 1, out var info, out var okError), okError);
+        Assert.Equal("image", info.Kind);
+        Assert.Equal("image/png", info.Mime);
+    }
+
+    [Fact]
+    public void MissingAndEmptyFilesAreReportedByName()
+    {
+        var dir = MediaTestDir.New();
+        try
+        {
+            var missing = Path.Combine(dir, "missing.jpg");
+            Assert.False(MediaSelection.TryCheck(new[] { missing }, out _, out var missingError));
+            Assert.Contains("missing.jpg", missingError);
+            Assert.Contains("does not exist", missingError);
+
+            var empty = Path.Combine(dir, "empty.png");
+            File.WriteAllBytes(empty, Array.Empty<byte>());
+            Assert.False(MediaSelection.TryCheck(new[] { empty }, out _, out var emptyError));
+            Assert.Contains("empty.png", emptyError);
+            Assert.Contains("is empty", emptyError);
+
+            Assert.False(MediaSelection.TryCheck(Array.Empty<string>(), out _, out var noneError));
+            Assert.Contains("No files", noneError);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+}
+
 public class MediaMessengerTests
 {
     private sealed class TestUser : IDisposable
@@ -151,7 +254,7 @@ public class MediaMessengerTests
 
     private static TestUser NewUser(string name, string relayUrl, Func<DateTimeOffset>? clock = null)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "kestrel-media-tests-" + Guid.NewGuid().ToString("N"));
+        var dir = MediaTestDir.New();
         var vault = new Vault(Path.Combine(dir, "kestrel.vault"));
         vault.Create("pass", Bytes.Random(32), memoryKb: 4096, iterations: 1);
         var account = AccountFactory.NewAccount(name);
@@ -197,6 +300,19 @@ public class MediaMessengerTests
         var m = Encoding.UTF8.GetBytes(marker);
         Buffer.BlockCopy(m, 0, data, 0, Math.Min(m.Length, data.Length));
         return data;
+    }
+
+    private static List<SelectedMediaFile> SelectFiles(string dir, params (string Name, byte[] Data)[] items)
+    {
+        var paths = new List<string>();
+        foreach (var item in items)
+        {
+            var path = Path.Combine(dir, item.Name);
+            File.WriteAllBytes(path, item.Data);
+            paths.Add(path);
+        }
+        Assert.True(MediaSelection.TryCheck(paths, out var files, out var error), error);
+        return files;
     }
 
     [Fact]
@@ -279,6 +395,256 @@ public class MediaMessengerTests
         Assert.Contains(progress, p => p.Phase == ReceivePhase.Processing &&
             p.FileName == "photo.jpg" && p.FileChunk == 3 && p.FileChunksTotal == 3 && p.FileFinished);
         Assert.Equal(1, progress[^1].FilesCompleted);
+    }
+
+    [Fact]
+    public async Task TenImagesSentInOneGoArriveInOrder()
+    {
+        using var relay = new FakeRelay { FetchBatchSize = Messenger.MaxPacketsPerFetch };
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var filesDir = MediaTestDir.New();
+        try
+        {
+            var images = Enumerable.Range(0, 10)
+                .Select(i => MakeFile(512 + i * 117, $"SECRET_BATCH_PHOTO_{i:00}"))
+                .ToList();
+            var selected = SelectFiles(filesDir, images
+                .Select((data, i) => (Name: $"photo-{i:00}.jpg", Data: data)).ToArray());
+            var progress = new List<MediaBatchProgress>();
+            var started = new List<string>();
+            var finished = new List<string>();
+
+            var result = await alice.Messenger.SendMediaFilesAsync(
+                bobInAlice, null, selected,
+                runLocked: action => action(),
+                progress: progress.Add,
+                transferStarted: started.Add,
+                transferFinished: finished.Add);
+
+            Assert.Equal(10, result.TotalFiles);
+            Assert.Equal(10, result.SentFiles);
+            Assert.Equal(-1, result.FailedIndex);
+            Assert.False(result.Stopped);
+            Assert.Equal(10, started.Count);
+            Assert.Equal(started.OrderBy(x => x), finished.OrderBy(x => x));
+            Assert.Contains(progress, p => p.Stage == MediaBatchStage.FileSent &&
+                p.FileIndex == 9 && p.FileCount == 10 && p.FileName == "photo-09.jpg");
+            Assert.Contains(progress, p => p.Stage == MediaBatchStage.Sending &&
+                p.FileIndex == 1 && p.FileName == "photo-01.jpg" && p.Chunk == 1 && p.Chunks == 1);
+            Assert.Equal(10, alice.Store.Contacts[0].Messages.Count);
+
+            var received = new List<ChatMessage>();
+            for (var guard = 0; guard < 4; guard++)
+            {
+                var got = await bob.Messenger.ReceiveAsync();
+                received.AddRange(got.Messages.Select(m => m.Message));
+                if (!got.BatchFull) break;
+            }
+            Assert.Equal(10, received.Count);
+            for (var i = 0; i < 10; i++)
+            {
+                Assert.Equal("image", received[i].Kind);
+                Assert.Equal($"photo-{i:00}.jpg", received[i].FileName);
+                Assert.Equal("image/jpeg", received[i].Mime);
+                Assert.Equal(images[i].Length, received[i].Size);
+                Assert.Equal(images[i], bob.Media.Read(received[i].MediaId));
+            }
+            Assert.All(relay.Deposited, p =>
+                Assert.DoesNotContain("SECRET_BATCH_PHOTO", Encoding.UTF8.GetString(p)));
+        }
+        finally { Directory.Delete(filesDir, true); }
+    }
+
+    [Fact]
+    public async Task BatchStopsOnErrorAndCancelsCurrentFile()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+        var filesDir = MediaTestDir.New();
+        try
+        {
+            var selected = SelectFiles(filesDir,
+                ("one.jpg", MakeFile(1000, "SECRET_BATCH_ONE")),
+                ("two.jpg", MakeFile(1100, "SECRET_BATCH_TWO")),
+                ("three.jpg", MakeFile(1200, "SECRET_BATCH_THREE")));
+            var calls = 0;
+            var started = new List<string>();
+            var finished = new List<string>();
+
+            var result = await alice.Messenger.SendMediaFilesAsync(
+                bobInAlice, null, selected,
+                runLocked: action =>
+                {
+                    calls++;
+                    if (calls == 2) throw new InvalidOperationException("network down");
+                    return action();
+                },
+                delay: _ => Task.CompletedTask,
+                transferStarted: started.Add,
+                transferFinished: finished.Add);
+
+            Assert.Equal(3, result.TotalFiles);
+            Assert.Equal(1, result.SentFiles);
+            Assert.Equal(1, result.FailedIndex);
+            Assert.Equal("two.jpg", result.FailedFileName);
+            Assert.Equal("network down", result.Error);
+            Assert.False(result.Stopped);
+            Assert.Equal(2, started.Count);
+            Assert.Equal(started.OrderBy(x => x), finished.OrderBy(x => x));
+            var sent = Assert.Single(alice.Store.Contacts[0].Messages);
+            Assert.Equal("one.jpg", sent.FileName);
+            var sealedFile = Assert.Single(alice.Media.ListFiles());
+            Assert.Equal(sent.MediaId, sealedFile.MediaId);
+            var got = await bob.Messenger.ReceiveAsync();
+            Assert.Equal("one.jpg", Assert.Single(got.Messages).Message.FileName);
+        }
+        finally { Directory.Delete(filesDir, true); }
+    }
+
+    [Fact]
+    public async Task BatchStopsAndCancelsCurrentFileWhenSessionEnds()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+        var filesDir = MediaTestDir.New();
+        try
+        {
+            var selected = SelectFiles(filesDir,
+                ("first.jpg", MakeFile(900, "SECRET_STOP_ONE")),
+                ("second.jpg", MakeFile(1000, "SECRET_STOP_TWO")));
+            var stop = false;
+            var calls = 0;
+            var progress = new List<MediaBatchProgress>();
+            var started = new List<string>();
+            var finished = new List<string>();
+
+            var result = await alice.Messenger.SendMediaFilesAsync(
+                bobInAlice, null, selected,
+                runLocked: action =>
+                {
+                    calls++;
+                    if (calls == 2)
+                    {
+                        stop = true;
+                        return Task.CompletedTask;
+                    }
+                    return action();
+                },
+                canContinue: () => !stop,
+                progress: progress.Add,
+                delay: _ => Task.CompletedTask,
+                transferStarted: started.Add,
+                transferFinished: finished.Add);
+
+            Assert.True(result.Stopped);
+            Assert.Equal(2, result.TotalFiles);
+            Assert.Equal(1, result.SentFiles);
+            Assert.Equal(-1, result.FailedIndex);
+            Assert.Equal(2, started.Count);
+            Assert.Equal(started.OrderBy(x => x), finished.OrderBy(x => x));
+            var sent = Assert.Single(alice.Store.Contacts[0].Messages);
+            Assert.Equal("first.jpg", sent.FileName);
+            Assert.Equal(sent.MediaId, Assert.Single(alice.Media.ListFiles()).MediaId);
+            Assert.DoesNotContain(progress, p => p.Stage == MediaBatchStage.FileSent && p.FileIndex == 1);
+        }
+        finally { Directory.Delete(filesDir, true); }
+    }
+
+    [Fact]
+    public async Task BatchWaitsAndRetriesWhenMailboxIsFull()
+    {
+        using var relay = new FakeRelay { MaxMessagesPerMailbox = 1 };
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+        var filesDir = MediaTestDir.New();
+        try
+        {
+            var image = MakeFile(MediaLimits.ChunkBytes + 100, "SECRET_BATCH_RETRY");
+            var selected = SelectFiles(filesDir, ("retry.jpg", image));
+            var progress = new List<MediaBatchProgress>();
+            var waits = 0;
+
+            var result = await alice.Messenger.SendMediaFilesAsync(
+                bobInAlice, null, selected,
+                runLocked: action => action(),
+                progress: progress.Add,
+                delay: async _ =>
+                {
+                    waits++;
+                    await bob.Messenger.ReceiveAsync();
+                });
+
+            Assert.Equal(1, result.TotalFiles);
+            Assert.Equal(1, result.SentFiles);
+            Assert.False(result.Stopped);
+            Assert.Equal(1, waits);
+            Assert.Contains(progress, p => p.Stage == MediaBatchStage.Waiting && p.Chunk == 1 && p.Chunks == 2);
+            Assert.Contains(progress, p => p.Stage == MediaBatchStage.Sending && p.Chunk == 2 && p.Chunks == 2);
+            var got = await bob.Messenger.ReceiveAsync();
+            var received = Assert.Single(got.Messages);
+            Assert.Equal("retry.jpg", received.Message.FileName);
+            Assert.Equal(image, bob.Media.Read(received.Message.MediaId));
+        }
+        finally { Directory.Delete(filesDir, true); }
+    }
+
+    [Fact]
+    public async Task BatchReportsGroupMembersThatGotFewerFiles()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        using var cara = NewUser("Cara", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        // Cara has no mailbox yet.
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var caraInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(cara.Account).ToCode()), "Cara");
+        var group = alice.Messenger.CreateGroup("Friends", new[] { bobInAlice, caraInAlice });
+        var filesDir = MediaTestDir.New();
+        try
+        {
+            var selected = SelectFiles(filesDir,
+                ("group-one.jpg", MakeFile(1000, "SECRET_GROUP_ONE")),
+                ("group-two.jpg", MakeFile(1200, "SECRET_GROUP_TWO")));
+            var progress = new List<MediaBatchProgress>();
+
+            var result = await alice.Messenger.SendMediaFilesAsync(
+                null, group, selected,
+                runLocked: action => action(),
+                progress: progress.Add,
+                delay: _ => Task.CompletedTask);
+
+            Assert.Equal(2, result.TotalFiles);
+            Assert.Equal(2, result.SentFiles);
+            Assert.True(result.GroupIncomplete);
+            Assert.Equal(1, result.WorstGroupSentMembers);
+            Assert.Equal(2, result.GroupMembersTotal);
+            Assert.Equal(2, group.Messages.Count);
+            Assert.Contains(progress, p => p.IsGroup && p.Stage == MediaBatchStage.Sending &&
+                p.SentMembers == 1 && p.TotalMembers == 2);
+        }
+        finally { Directory.Delete(filesDir, true); }
     }
 
     [Fact]
@@ -467,6 +833,66 @@ public class MediaMessengerTests
         var got = await bob.Messenger.ReceiveAsync();
         Assert.Equal(2, got.Messages.Count);
         Assert.Equal("Between the chunks", got.Messages[0].Message.Text);
+        Assert.Equal("image", got.Messages[1].Message.Kind);
+        Assert.Equal(image, bob.Media.Read(got.Messages[1].Message.MediaId));
+    }
+
+    [Fact]
+    public async Task TextMessageIsHighPriorityAndArrivesBeforeQueuedFileChunks()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        // Start the chat session first.
+        await alice.Messenger.SendTextAsync(bobInAlice, "Hello");
+        Assert.Single((await bob.Messenger.ReceiveAsync()).Messages);
+        relay.Deposited.Clear();
+        relay.DepositPriority.Clear();
+
+        var image = MakeFile(2 * MediaLimits.ChunkBytes + 100, "SECRET_PRIORITY_IMAGE");
+        var transfer = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        Assert.Equal(3, transfer.TotalChunks);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        await alice.Messenger.SendTextAsync(bobInAlice, "Quick message");
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+
+        Assert.Equal(new[] { false, false, true, false }, relay.DepositPriority);
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Equal(2, got.Messages.Count);
+        Assert.Equal("Quick message", got.Messages[0].Message.Text);
+        Assert.Equal("image", got.Messages[1].Message.Kind);
+        Assert.Equal(image, bob.Media.Read(got.Messages[1].Message.MediaId));
+    }
+
+    [Fact]
+    public async Task FirstFileThenTextArrivesWhenReceiverWasOffline()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        // No earlier session: the first file chunk carries the session start.
+        var image = MakeFile(2 * MediaLimits.ChunkBytes + 100, "SECRET_OFFLINE_IMAGE");
+        var transfer = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "photo.jpg", "image/jpeg");
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+        await alice.Messenger.SendTextAsync(bobInAlice, "Quick message");
+        await alice.Messenger.SendNextMediaChunkAsync(transfer);
+
+        Assert.Equal(new[] { true, false, true, false }, relay.DepositPriority);
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Equal(2, got.Messages.Count);
+        Assert.Equal("Quick message", got.Messages[0].Message.Text);
         Assert.Equal("image", got.Messages[1].Message.Kind);
         Assert.Equal(image, bob.Media.Read(got.Messages[1].Message.MediaId));
     }

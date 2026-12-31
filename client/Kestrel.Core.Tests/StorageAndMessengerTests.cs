@@ -550,6 +550,7 @@ public class MessengerTests
         now += TimeSpan.FromSeconds(10);
         Assert.Equal(1, await bob.SendPendingContactRequestsAsync());
         Assert.False(aliceInBob.ContactRequestPending);
+        Assert.Equal(new[] { true }, relay.DepositPriority);
         Assert.Equal(0, await bob.SendPendingContactRequestsAsync());
 
         var got = await alice.ReceiveAsync();

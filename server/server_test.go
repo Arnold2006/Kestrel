@@ -438,6 +438,228 @@ func TestConfig(t *testing.T) {
 	}
 }
 
+// setFastClock gives each deposit a different timestamp so ordering is stable on every OS.
+func setFastClock(store *Store) {
+	tick := time.Now().UnixNano()
+	store.now = func() time.Time { tick += 1000; return time.Unix(0, tick) }
+}
+
+func createTestMailbox(t *testing.T, ts *httptest.Server, id, key string) map[string]string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"read_key": key})
+	if resp, _ := doReq(t, "PUT", ts.URL+"/v1/mailboxes/"+id, body, nil); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create: got %d", resp.StatusCode)
+	}
+	return map[string]string{readKeyHeader: key}
+}
+
+func fetchTestPackets(t *testing.T, ts *httptest.Server, id string, auth map[string]string) []string {
+	t.Helper()
+	return fetchTestPacketsWith(t, ts, id, auth, true)
+}
+
+func fetchTestPacketsWith(t *testing.T, ts *httptest.Server, id string, auth map[string]string, prioritize bool) []string {
+	t.Helper()
+	headers := map[string]string{}
+	for k, v := range auth {
+		headers[k] = v
+	}
+	if prioritize {
+		headers[priorityHeader] = "high"
+	}
+	resp, out := doReq(t, "GET", ts.URL+"/v1/mailboxes/"+id+"/messages", nil, headers)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetch: got %d", resp.StatusCode)
+	}
+	var got struct {
+		Messages []struct {
+			Data string `json:"data"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	list := make([]string, 0, len(got.Messages))
+	for _, m := range got.Messages {
+		b, err := base64.StdEncoding.DecodeString(m.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, string(b))
+	}
+	return list
+}
+
+func TestHighPriorityPacketsAreFetchedFirst(t *testing.T) {
+	_, store, ts := testServer(t, time.Hour)
+	id := randHex64(t)
+	key := hex.EncodeToString(bytes.Repeat([]byte{0x55}, 32))
+	auth := createTestMailbox(t, ts, id, key)
+	setFastClock(store)
+
+	for i := 0; i < 10; i++ {
+		resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages",
+			[]byte(fmt.Sprintf("normal-%02d", i)), nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("normal deposit %d: %d", i, resp.StatusCode)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages",
+			[]byte(fmt.Sprintf("urgent-%02d", i)), map[string]string{priorityHeader: "high"})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("urgent deposit %d: %d", i, resp.StatusCode)
+		}
+	}
+
+	first := fetchTestPackets(t, ts, id, auth)
+	if len(first) != fetchBatchMessages {
+		t.Fatalf("first fetch: got %d packets, want %d", len(first), fetchBatchMessages)
+	}
+	if first[0] != "urgent-00" || first[1] != "urgent-01" {
+		t.Fatalf("priority packets not first: %v", first[:2])
+	}
+	for i := 0; i < 6; i++ {
+		if first[2+i] != fmt.Sprintf("normal-%02d", i) {
+			t.Fatalf("normal order changed: %v", first[2:])
+		}
+	}
+	second := fetchTestPackets(t, ts, id, auth)
+	if len(second) != 4 {
+		t.Fatalf("second fetch: got %d packets, want 4", len(second))
+	}
+	for i := 0; i < 4; i++ {
+		if second[i] != fmt.Sprintf("normal-%02d", 6+i) {
+			t.Fatalf("normal order changed: %v", second)
+		}
+	}
+}
+
+func TestFetchWithoutPriorityHeaderKeepsArrivalOrder(t *testing.T) {
+	_, store, ts := testServer(t, time.Hour)
+	id := randHex64(t)
+	key := hex.EncodeToString(bytes.Repeat([]byte{0x88}, 32))
+	auth := createTestMailbox(t, ts, id, key)
+	setFastClock(store)
+
+	for _, p := range []string{"normal-1", "normal-2"} {
+		resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte(p), nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("normal deposit %q: %d", p, resp.StatusCode)
+		}
+	}
+	resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte("urgent"),
+		map[string]string{priorityHeader: "high"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("urgent deposit: %d", resp.StatusCode)
+	}
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte("normal-3"), nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("normal-3 deposit: %d", resp.StatusCode)
+	}
+
+	got := fetchTestPacketsWith(t, ts, id, auth, false)
+	want := []string{"normal-1", "normal-2", "urgent", "normal-3"}
+	if len(got) != len(want) {
+		t.Fatalf("fetch: got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("fetch: got %v, want %v", got, want)
+		}
+	}
+}
+
+func TestHighPriorityReserveAllowsMessageInFullMailbox(t *testing.T) {
+	_, store, ts := testServer(t, time.Hour)
+	store.maxMessages = 3
+	store.normalMaxMessages = 2
+	store.maxBytes = 1024
+	store.normalMaxBytes = 512
+	id := randHex64(t)
+	key := hex.EncodeToString(bytes.Repeat([]byte{0x66}, 32))
+	auth := createTestMailbox(t, ts, id, key)
+	setFastClock(store)
+
+	for _, payload := range []string{"normal-1", "normal-2"} {
+		resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte(payload), nil)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("normal deposit %q: %d", payload, resp.StatusCode)
+		}
+	}
+	resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte("normal-3"), nil)
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("normal over reserve: got %d, want 507", resp.StatusCode)
+	}
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte("urgent-1"),
+		map[string]string{priorityHeader: "high"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("urgent in reserve: got %d", resp.StatusCode)
+	}
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", []byte("urgent-2"),
+		map[string]string{priorityHeader: "high"})
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("urgent over full mailbox: got %d, want 507", resp.StatusCode)
+	}
+
+	got := fetchTestPackets(t, ts, id, auth)
+	want := []string{"urgent-1", "normal-1", "normal-2"}
+	if len(got) != len(want) {
+		t.Fatalf("fetch: got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("fetch: got %v, want %v", got, want)
+		}
+	}
+}
+
+func TestHighPriorityReserveUsesByteLimit(t *testing.T) {
+	_, store, ts := testServer(t, time.Hour)
+	store.maxMessages = 100
+	store.normalMaxMessages = 100
+	store.maxBytes = 100
+	store.normalMaxBytes = 80
+	id := randHex64(t)
+	key := hex.EncodeToString(bytes.Repeat([]byte{0x77}, 32))
+	auth := createTestMailbox(t, ts, id, key)
+	setFastClock(store)
+
+	resp, _ := doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", bytes.Repeat([]byte("a"), 50), nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first normal: %d", resp.StatusCode)
+	}
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", bytes.Repeat([]byte("b"), 40), nil)
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("normal over byte reserve: %d, want 507", resp.StatusCode)
+	}
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", bytes.Repeat([]byte("c"), 30), nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("urgent in byte reserve: %d", resp.StatusCode)
+	}
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/mailboxes/"+id+"/messages", bytes.Repeat([]byte("d"), 30), nil)
+	if resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("urgent over full bytes: %d, want 507", resp.StatusCode)
+	}
+	if got := fetchTestPackets(t, ts, id, auth); len(got) != 2 {
+		t.Fatalf("fetch: got %d packets, want 2", len(got))
+	}
+}
+
+func TestDefaultMailboxReserve(t *testing.T) {
+	cfg := defaultConfig()
+	store, err := NewStore(t.TempDir(), time.Hour, cfg.MaxMessagesPerMailbox, cfg.MaxMailboxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxMessagesPerMailbox-store.normalMaxMessages != priorityReserveMessages {
+		t.Fatalf("priority message reserve = %d, want %d", cfg.MaxMessagesPerMailbox-store.normalMaxMessages, priorityReserveMessages)
+	}
+	if cfg.MaxMailboxBytes-store.normalMaxBytes != priorityReserveBytes {
+		t.Fatalf("priority byte reserve = %d, want %d", cfg.MaxMailboxBytes-store.normalMaxBytes, priorityReserveBytes)
+	}
+}
+
 func TestHashHelper(t *testing.T) {
 	// sanity: sha256 helper matches the crypto used by CreateMailbox
 	h := sha256.Sum256([]byte{1, 2, 3})

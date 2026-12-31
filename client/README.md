@@ -6,6 +6,15 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.15:** Text messages arrive quickly, even when large files are waiting
+  in the mailbox. Text, group text, contact requests, profile pictures, group
+  invites and group leave notices are high priority, and so is the first
+  packet of a new chat. The server sends high-priority packets first and keeps
+  some mailbox space free for them. You can also pick several files at once
+  with **+**; Kestrel checks all of them first and sends them one by one.
+  Priority delivery needs Kestrel 0.9.15 on both sides and the updated server.
+  Older clients still work with the updated server. This client also works
+  with an older server, but then packets arrive in arrival order.
 - **0.9.14:** Clients 0.9.13 and older must install 0.9.14. The client and
   server now use the corrected `X-Kestrel-Read-Key` request header. The old
   header name is not accepted, so older clients cannot fetch messages or send
@@ -38,7 +47,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.14-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.15-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
@@ -46,7 +55,7 @@ touches the data folder or `kestrel.vault`.
 
 ## Install
 
-1. Run `Kestrel-0.9.14-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.15-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -237,6 +246,19 @@ The app needs an internet connection.
   server traffic through it. `tor.exe` is stopped when the app closes
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
+- Message priority: Kestrel marks text messages, group text, contact
+  requests, profile pictures, group invites and group leave notices as high
+  priority. The first packet of a new chat session is also high priority,
+  because it carries the keys needed to open the next packets. File chunks use
+  normal priority. The server sends high-priority packets before normal ones,
+  so a short message does not wait behind a large file in the queue. Each
+  mailbox keeps 500 packet slots and 8 MiB free for high-priority packets.
+  This client can decrypt a packet that arrives ahead of up to 10,500 skipped
+  packets. It asks the server for priority order when it fetches. Older clients
+  do not send that request and get packets in arrival order, so they stay
+  compatible. Priority delivery needs this client on both sides and a server
+  with priority support. A new client still works with an older server, but
+  then packets arrive in arrival order.
 - Padding: messages are padded to 256-byte buckets.
 - Links: `http://` and `https://` links in text messages are shown as
   clickable links. Click one to open it in your default browser. Other
@@ -245,8 +267,14 @@ The app needs an internet connection.
   and click Copy. Right-click a message and click Copy message to copy all
   of it, or Select all to select it. Paste into the message box with Ctrl+V,
   or right-click and click Paste.
-- Images, videos, ZIP and RAR files: click the round **+** button, pick a file
-  (up to 500 MB), and Kestrel sends it as ordered encrypted chunks. The receiver joins
+- Images, videos, ZIP and RAR files: click the round **+** button and pick one
+  or more files (each up to 500 MB). Kestrel sends them one by one. Each file is
+  its own message and is sent as ordered encrypted chunks. While several files
+  are sending, the status bar shows which file is in progress, for example
+  **Sending file 2 of 10: photo.jpg… 1/3**. The **+** button is disabled until
+  the batch finishes, so two batches cannot overlap. If one chosen file has a
+  bad type, is empty, is too large or is missing, Kestrel sends none of the
+  chosen files and shows which file has the problem. The receiver joins
   the chunks and saves one sealed file `<base>\<username>\media\<id>.kmedia`.
   The file key comes from the account read key and the media ID through
   HKDF-SHA256; the file is sealed with XChaCha20-Poly1305. The relay
@@ -255,7 +283,8 @@ The app needs an internet connection.
   with part numbers 001 to 999. Examples are `backup.zip.001`,
   `backup.zip.002`, `photos.rar.001`, `backup.7z.001` and `backup.001`,
   `backup.002`. `.zip.NNN` and `.rar.NNN` parts are archive files. Other
-  split parts are sent as plain files. Send all parts, one part per message.
+  split parts are sent as plain files. You can pick all parts at once; each
+  part is sent as its own message.
   On the other computer, save all parts to the same folder and open the
   `.001` part with your archive tool.
 - Media viewer: images and videos open inside Kestrel. The app carries
@@ -305,7 +334,9 @@ The app needs an internet connection.
   secret, wrong prekey ID rejected.
 - Double Ratchet: back-and-forth talk, out of order delivery, replay
   rejected, tampered packet rejected, wrong recipient rejected,
-  state unchanged after a failed decrypt.
+  state unchanged after a failed decrypt, and a message that arrives
+  ahead of 10,000 skipped packets still decrypts, and a packet beyond the
+  10,500 skipped-key limit is rejected.
 - Vault: create/unlock/save, wrong passphrase fails, tampered file
   fails, no plaintext in the file, new vaults have no DPAPI key, old
   version 1 vaults open and upgrade to the portable version. A second
@@ -344,6 +375,13 @@ The app needs an internet connection.
   last seen time after an old heartbeat, and unknown status for a missing
   mailbox.
 - Tor log: reads the bootstrap percent from Tor log lines.
+- Media selection: several chosen files are checked in order, and one bad
+  file rejects the whole selection before any file is sent.
+- Media batch: ten selected images sent in one run arrive in order as ten
+  separate messages. An error stops the batch and cancels the unsent file, a
+  session end stops the batch and cancels the current file, a full mailbox
+  waits and retries, and a partial group send reports how many members got
+  the files.
 - Media: the encrypted media file is sealed in the user media folder;
   images, videos, ZIP and RAR files are sent in chunks below the relay packet limit,
   the receiver gets the same bytes, the vault keeps only message
@@ -364,6 +402,12 @@ The app needs an internet connection.
   When a mailbox is full, a direct or group sender waits and sends the same
   chunk again after the receiver fetches. A group member mailbox stays on the
   same chunk. Incomplete incoming media is dropped after 6 idle hours.
+- Message priority: a text message is marked high priority while file chunks
+  stay normal. The receiver gets the text before the queued file chunks, and
+  still gets the complete image afterwards. In a new chat, the first file
+  chunk carries the session start as high priority, so a later text message
+  arrives and decrypts before the rest of the file. Group text, invites, leave
+  notices, contact requests and profile updates are marked high priority.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
 - Users: the user folder is `<base>\<username>`; two users log in with

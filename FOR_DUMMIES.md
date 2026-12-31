@@ -90,9 +90,11 @@ How the app uses the mailbox:
 - **Deposit:** the app sends a sealed packet to another mailbox. This needs
   no read key. Anyone who knows a mailbox ID can deposit a packet, but only
   the owner can fetch or delete packets.
-- **Fetch:** the app sends the read key in a request header. The server
-  compares it with the stored hash and returns up to 8 packets. It removes
-  those packets from the mailbox.
+- **Fetch:** the app sends the read key in a request header. It also sends
+  `X-Kestrel-Priority: high` to ask for high-priority packets first. The
+  server compares the read key with the stored hash and returns up to 8
+  packets. It removes those packets from the mailbox. A fetch without the
+  priority header gets packets in arrival order, as before.
 - **Heartbeat:** the app checks in about once a minute while unlocked. The
   server records the time. A contact can ask the open status endpoint, a
   server address that needs no key, whether a mailbox was online in the last
@@ -101,6 +103,15 @@ How the app uses the mailbox:
 
 By default, a mailbox holds up to 5 GB (5 GiB) and up to 10,000 packets.
 Both limits apply. Packets expire after 14 days.
+
+Text messages, group text, contact requests, profile pictures, group invites
+and group leave notices are marked **high priority**. The first packet of a
+new chat is marked high priority too, because it carries the keys needed to
+open later packets. File chunks are normal priority. The server sends
+high-priority packets first. It also keeps 500 packet slots and 8 MiB of each
+mailbox free for high-priority packets, so a full queue of file chunks cannot
+block them. The server can see which packets are marked high priority, but it
+cannot tell whether a marked packet holds text or something else.
 
 The 5 GB counts sealed packet bytes, not original file bytes. A 500 MB file
 uses about 700 MB of mailbox space, so 5 GB holds about seven 500 MB files.
@@ -132,13 +143,21 @@ Images, videos, ZIP and RAR files are split into chunks of 600 KiB. Each
 chunk goes inside a normal sealed packet. The receiver joins the chunks and
 saves one sealed file, `.kmedia`, in the user media folder.
 
+You can pick several files at once in the file picker. Kestrel sends them one
+after the other, and each file is one message. If one chosen file is not
+allowed, Kestrel sends none of them and says which file has the problem.
+
 The local file key comes from the account read key and the random media ID
 through HKDF-SHA256. HKDF-SHA256 derives one key from another. The file is
 locked with XChaCha20-Poly1305. The server sees the same kind of sealed
 packets as for text.
 
 A file can be up to 500 MB and uses up to 854 packets. If a mailbox is full,
-the sender waits and tries again after the receiver fetches.
+the sender waits and tries again after the receiver fetches. A text message
+sent during a large file transfer is marked high priority, so the other app
+can receive it before the remaining file chunks. A text packet can arrive
+ahead of many queued file chunks. The app then keeps up to 10,500 skipped
+packet keys so it can open the file chunks later.
 
 Group messages and files are encrypted separately for every other member
 through the normal one-to-one session. Each member's mailbox gets its own
@@ -173,9 +192,10 @@ sealed packet.
 - **Your vault:** only you can open it with your passphrase. The server never
   gets it.
 - **What the server can still see:** which mailbox IDs are active, packet
-  count and sizes, when packets arrive, when they are fetched, and heartbeat
-  or online times. Padding hides small length differences, but text packets
-  are small and file chunks are large.
+  count and sizes, which packets are marked high priority, when packets
+  arrive, when they are fetched, and heartbeat or online times. Padding hides
+  small length differences, but text packets are small and file chunks are
+  large.
 - **Packet headers are not encrypted:** the first packet of a new chat shows
   the packet type, the sender's public user ID, an ephemeral public key and
   prekey numbers. Later packets show a ratchet header with a public key and
