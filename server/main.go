@@ -36,8 +36,10 @@ func defaultConfig() Config {
 		DataDir:               "/var/lib/kestral/store",
 		MessageTTLDays:        14,
 		MaxPacketBytes:        1048576,
-		MaxMessagesPerMailbox: 5000,
-		MaxMailboxBytes:       67108864,
+		// 5 GiB lets an offline user receive several large files.
+		// 10,000 packets covers 5 GiB of 1 MiB packets, the largest allowed.
+		MaxMessagesPerMailbox: 10000,
+		MaxMailboxBytes:       5 * 1024 * 1024 * 1024,
 	}
 }
 
@@ -194,6 +196,8 @@ func main() {
 	done := make(chan error, 1)
 	go func() { done <- httpSrv.Serve(ln) }()
 
+	log.Printf("mailbox limits: max_mailbox_bytes=%d max_messages_per_mailbox=%d message_ttl_days=%d",
+		cfg.MaxMailboxBytes, cfg.MaxMessagesPerMailbox, cfg.MessageTTLDays)
 	log.Printf("listening on %s (loopback only)", cfg.Listen)
 
 	select {

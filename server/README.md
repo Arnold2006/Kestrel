@@ -50,9 +50,18 @@ sudo cat /var/lib/tor/kestral/hostname
 
 The server listens on loopback only (`127.0.0.1:8422` by default). Its config
 file is `/etc/kestral/kestral-server.conf`. By default a mailbox holds up to
-64 MiB and 5000 packets. Each fetch returns at most 8 packets, so large files
-from Kestrel arrive over several fetches. The rest stay in the mailbox for the
-next fetch.
+5 GB (5 GiB, 5368709120 bytes) and 10,000 packets. Each fetch returns at most
+8 packets, so large files from Kestrel arrive over several fetches. The rest
+stay in the mailbox for the next fetch. The 5 GB limit lets a user send
+several large files to a user who is offline. Make sure the server disk has
+enough free space for the mailboxes (up to 5 GB for each user).
+
+The mailbox limit counts sealed packet bytes on disk, not the original file
+sizes. Kestrel packs each 600 KiB file chunk into about 820 KiB of encrypted
+packet data, so a 500 MB file uses about 700 MB of mailbox space. A 5 GB
+mailbox holds about seven 500 MB files. Packets also expire after 14 days by
+default (`message_ttl_days = 14`), so an offline user must log in within that
+time to receive them.
 
 ## Update an installed server
 
@@ -60,14 +69,38 @@ next fetch.
 2. Copy `kestral-server-amd64` to the server as `/tmp/kestral-server`.
 3. Optional: keep a copy of the old binary for rollback:
    `sudo cp /opt/kestral/bin/kestral-server /root/kestral-server.old`.
-4. On the server, install it and restart the service:
+4. Raise the mailbox limit in `/etc/kestral/kestral-server.conf` **before**
+   the restart. Set these two lines:
+
+   ```
+   max_messages_per_mailbox = 10000
+   max_mailbox_bytes = 5368709120
+   ```
+
+   If the config still has the old default lines (`5000` and `67108864`), you
+   can instead run the new installer with the new binary. It raises only those
+   old default values, keeps other custom settings, and restarts an active
+   service:
+
+   ```
+   sudo KESTRAL_BIN=/tmp/kestral-server bash /tmp/install.sh
+   ```
+
+   If you use custom mailbox limits, edit the config by hand as above. A
+   server that still has the old limits stops accepting new packets when its
+   mailbox reaches 64 MiB or 5000 packets.
+
+5. Install the binary and restart the service:
 
    ```
    sudo install -m 0750 -o root -g kestral /tmp/kestral-server /opt/kestral/bin/kestral-server
    sudo systemctl restart kestral-server
    ```
 
-5. Check the service: `systemctl status kestral-server`.
+6. Check the service and the applied limits. The startup log shows
+   `mailbox limits: max_mailbox_bytes=5368709120 max_messages_per_mailbox=10000`:
 
-A Kestrel client that sends files above 64 MB needs this server update to
-fetch the file in batches.
+   ```
+   systemctl status kestral-server
+   sudo journalctl -u kestral-server -n 20 --no-pager
+   ```

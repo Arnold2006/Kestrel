@@ -476,30 +476,52 @@ fi
 log "Creating Kestral Server user, folders and service"
 id "$KESTRAL_USER" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/kestral --shell /usr/sbin/nologin "$KESTRAL_USER"
 install -d -m 0700 -o "$KESTRAL_USER" -g "$KESTRAL_USER" /var/lib/kestral
+AVAIL_KB="$(df -Pk /var/lib/kestral 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+case "$AVAIL_KB" in
+  ''|*[!0-9]*) ;;
+  *) if [ "$AVAIL_KB" -lt 5242880 ]; then
+       warn "Less than 5 GB is free for /var/lib/kestral. Full mailboxes can fill the disk."
+     fi ;;
+esac
 install -d -m 0750 -o root -g "$KESTRAL_USER" /opt/kestral /opt/kestral/bin
 install -d -m 0750 -o root -g "$KESTRAL_USER" /etc/kestral
 
 HAVE_BIN=0
+KESTRAL_RESTART=0
 if [ -n "$KESTRAL_BIN" ] && [ -f "$KESTRAL_BIN" ]; then
   install -m 0750 -o root -g "$KESTRAL_USER" "$KESTRAL_BIN" /opt/kestral/bin/kestral-server
   HAVE_BIN=1
+  KESTRAL_RESTART=1
 elif [ -x /opt/kestral/bin/kestral-server ]; then
   HAVE_BIN=1
 fi
 
-if [ ! -f /etc/kestral/kestral-server.conf ]; then
-  cat > /etc/kestral/kestral-server.conf <<EOF
+KESTRAL_CONF=/etc/kestral/kestral-server.conf
+if [ ! -f "$KESTRAL_CONF" ]; then
+  cat > "$KESTRAL_CONF" <<EOF
 # Kestral Server config (keys must match the Kestral Server binary)
 listen = 127.0.0.1:${KESTRAL_PORT}
 # Never listen on a public address. Tor reaches this port on loopback only.
 data_dir = /var/lib/kestral/store
 message_ttl_days = 14
 max_packet_bytes = 1048576
-max_messages_per_mailbox = 5000
-max_mailbox_bytes = 67108864
+max_messages_per_mailbox = 10000
+# 5 GiB mailbox, so an offline user can receive several large files.
+max_mailbox_bytes = 5368709120
 EOF
-  chown root:"$KESTRAL_USER" /etc/kestral/kestral-server.conf
-  chmod 640 /etc/kestral/kestral-server.conf
+  chown root:"$KESTRAL_USER" "$KESTRAL_CONF"
+  chmod 640 "$KESTRAL_CONF"
+else
+  # Raise the old default mailbox limits (64 MiB and 5000 packets).
+  # Other custom values stay as they are.
+  if grep -Eq '^[[:space:]]*max_mailbox_bytes[[:space:]]*=[[:space:]]*67108864[[:space:]]*$' "$KESTRAL_CONF"; then
+    sed -i -E 's/^[[:space:]]*max_mailbox_bytes[[:space:]]*=[[:space:]]*67108864[[:space:]]*$/max_mailbox_bytes = 5368709120/' "$KESTRAL_CONF"
+    KESTRAL_RESTART=1
+  fi
+  if grep -Eq '^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$' "$KESTRAL_CONF"; then
+    sed -i -E 's/^[[:space:]]*max_messages_per_mailbox[[:space:]]*=[[:space:]]*5000[[:space:]]*$/max_messages_per_mailbox = 10000/' "$KESTRAL_CONF"
+    KESTRAL_RESTART=1
+  fi
 fi
 
 cat > /etc/systemd/system/kestral-server.service <<EOF
@@ -554,8 +576,20 @@ EOF
 systemctl daemon-reload
 
 if [ "$HAVE_BIN" = "1" ]; then
-  systemctl enable --now kestral-server >/dev/null 2>&1 || warn "kestral-server did not start. Check: journalctl -u kestral-server"
-  log "Kestral Server service enabled"
+  if [ "$KESTRAL_RESTART" = "1" ] && systemctl is-active --quiet kestral-server; then
+    systemctl enable kestral-server >/dev/null 2>&1 || true
+    if systemctl restart kestral-server >/dev/null 2>&1; then
+      log "Kestral Server service restarted with the updated binary and config"
+    else
+      warn "kestral-server did not restart. Check: journalctl -u kestral-server"
+    fi
+  else
+    if systemctl enable --now kestral-server >/dev/null 2>&1; then
+      log "Kestral Server service enabled"
+    else
+      warn "kestral-server did not start. Check: journalctl -u kestral-server"
+    fi
+  fi
 else
   warn "No Kestral Server binary found. Put it at /opt/kestral/bin/kestral-server (owner root, mode 0750),"
   warn "then run: systemctl enable --now kestral-server"

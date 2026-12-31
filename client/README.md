@@ -372,11 +372,13 @@ Run `dotnet test` to check them on your computer.
 - There is no message delivery receipt and no offline queue limit
   warning in the app.
 - A media file is limited to 500 MB and is sent as up to 854 encrypted
-  parts. The server mailbox holds 64 MB, so when it is full Kestrel waits
-  and tries again. Both people must keep Kestrel open until the file is
+  parts. The server mailbox holds up to 5 GB, so Kestrel can queue several
+  large files for a user who is offline. When the mailbox is full, Kestrel
+  waits and tries again. Both people must keep Kestrel open until the file is
   complete. A transfer that is cut in the middle by closing the app does not
-  continue after restart. The server must also return waiting packets in
-  small batches (see `server/README.md`).
+  continue after restart. The server must run the updated config with
+  `max_mailbox_bytes = 5368709120` and `max_messages_per_mailbox = 10000`
+  (see `server/README.md`).
 - Groups have no add-member or remove-member button yet. You choose the
   contacts when you make a group. Other people can decline an invite or
   leave the group. A group holds up to 50 members. There is no unblock

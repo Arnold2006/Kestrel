@@ -333,6 +333,43 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
+func TestLoadFiveGigabyteMailboxConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "kestral-server.conf")
+	conf := "listen = 127.0.0.1:8422\ndata_dir = " + dir + "/data\nmessage_ttl_days = 14\nmax_packet_bytes = 1048576\nmax_messages_per_mailbox = 10000\nmax_mailbox_bytes = 5368709120\n"
+	if err := os.WriteFile(p, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(p)
+	if err != nil {
+		t.Fatalf("load 5 GiB config: %v", err)
+	}
+	const fiveGiB int64 = 5 * 1024 * 1024 * 1024
+	if cfg.MaxMailboxBytes != fiveGiB || cfg.MaxMessagesPerMailbox != 10000 {
+		t.Fatalf("unexpected limits: bytes=%d messages=%d", cfg.MaxMailboxBytes, cfg.MaxMessagesPerMailbox)
+	}
+	if _, err := NewStore(cfg.DataDir, time.Duration(cfg.MessageTTLDays)*24*time.Hour,
+		cfg.MaxMessagesPerMailbox, cfg.MaxMailboxBytes); err != nil {
+		t.Fatalf("store with 5 GiB limits: %v", err)
+	}
+}
+
+func TestDefaultMailboxLimits(t *testing.T) {
+	cfg := defaultConfig()
+	const fiveGiB int64 = 5 * 1024 * 1024 * 1024
+	if cfg.MaxMailboxBytes != fiveGiB {
+		t.Fatalf("default max mailbox bytes = %d, want %d", cfg.MaxMailboxBytes, fiveGiB)
+	}
+	if cfg.MaxMessagesPerMailbox != 10000 {
+		t.Fatalf("default max messages per mailbox = %d, want 10000", cfg.MaxMessagesPerMailbox)
+	}
+	// Even full-size packets must fit in a 5 GiB mailbox, not just the byte limit.
+	neededPackets := (fiveGiB + cfg.MaxPacketBytes - 1) / cfg.MaxPacketBytes
+	if int64(cfg.MaxMessagesPerMailbox) < neededPackets {
+		t.Fatalf("max messages per mailbox %d is below %d full-size packets", cfg.MaxMessagesPerMailbox, neededPackets)
+	}
+}
+
 func TestConfig(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "kestral-server.conf")
