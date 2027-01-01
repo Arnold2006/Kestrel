@@ -712,6 +712,7 @@ public partial class MainWindow : Window
             // Try pending contact requests even when receiving failed.
             var sentRequests = await messenger.SendPendingContactRequestsAsync();
             var sentProfiles = await messenger.SendPendingProfilesAsync();
+            await messenger.SendMissingProfileRequestsAsync();
             var sentGroupInvites = await messenger.SendPendingGroupInvitesAsync();
             var sentGroupLeaves = await messenger.SendPendingGroupLeavesAsync();
             await Dispatcher.InvokeAsync(() =>
@@ -940,7 +941,8 @@ public partial class MainWindow : Window
         {
             result = null;
         }
-        _avatarCache[key] = result;
+        // Do not cache a failed read. The next refresh can try again.
+        if (result is not null) _avatarCache[key] = result;
         return result;
     }
 
@@ -1556,10 +1558,6 @@ public partial class MainWindow : Window
             // Save the chat and profile changes first. If the save fails, the sealed
             // file stays and no chat message points to a missing file.
             var removed = _store.RemoveMediaReferences(mediaId);
-            if (removed.OwnAvatar)
-            {
-                foreach (var c in _store.Contacts.Where(c => !c.GroupOnly)) c.ProfilePending = true;
-            }
             if (removed.Changed) SaveStore();
             _previewCache.Remove(mediaId);
             _avatarCache.Clear();
@@ -1592,19 +1590,10 @@ public partial class MainWindow : Window
         try
         {
             if (_store?.Account is null || _vault is null || _mediaStore is null) return;
-            var oldId = _store.Account.AvatarId ?? "";
             try
             {
-                if (selected is null)
-                {
-                    _store.Account.AvatarId = "";
-                }
-                else
-                {
-                    var newId = Bytes.BytesToHex(Bytes.Random(16));
-                    _mediaStore.Save(newId, selected);
-                    _store.Account.AvatarId = newId;
-                }
+                if (selected is null) _store.RemoveOwnAvatar(_mediaStore);
+                else _store.SetOwnAvatar(_mediaStore, selected);
             }
             catch (Exception ex)
             {
@@ -1612,11 +1601,6 @@ public partial class MainWindow : Window
                     MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            if (oldId.Length > 0 && !_store.IsMediaUsed(oldId))
-            {
-                try { _mediaStore.Delete(oldId); } catch { /* best effort */ }
-            }
-            foreach (var c in _store.Contacts.Where(c => !c.GroupOnly)) c.ProfilePending = true;
             SaveStore();
             _avatarCache.Clear();
             UpdateHeaderAvatar();

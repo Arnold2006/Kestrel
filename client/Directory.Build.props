@@ -1,5 +1,12 @@
 <Project>
   <PropertyGroup>
+    <!-- Shared client and MSI version. build.ps1 reads this value. -->
+    <Version>0.9.20</Version>
+    <FileVersion>$(Version).0</FileVersion>
+    <InformationalVersion>$(Version)</InformationalVersion>
+    <AssemblyVersion>$(Version).0</AssemblyVersion>
+  </PropertyGroup>
+  <PropertyGroup>
     <!-- Lock exact package versions and content hashes in packages.lock.json.
          See client/check-packages.ps1 for the lock refresh command. -->
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>

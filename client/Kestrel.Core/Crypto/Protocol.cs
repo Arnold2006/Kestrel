@@ -6,7 +6,7 @@ namespace Kestrel.Core.Crypto;
 /// <summary>Plain chat message envelope, sent inside the encrypted packet.</summary>
 public sealed class ChatEnvelope
 {
-    /// <summary>"text", "media_chunk", "contact_request", "profile", "group_invite", "group_text" or "group_media_chunk".</summary>
+    /// <summary>"text", "media_chunk", "contact_request", "profile", "profile_request", "group_invite", "group_text" or "group_media_chunk".</summary>
     public string Type { get; set; } = "text";
     public string Body { get; set; } = "";
     public long Timestamp { get; set; }
@@ -29,6 +29,7 @@ public sealed class ChatEnvelope
     // Profile update fields. AvatarId is empty when the sender removed the picture.
     public string? AvatarId { get; set; }
     public byte[]? Avatar { get; set; }
+    public long ProfileRevision { get; set; }
 
     // Group fields. GroupMembers lists every member with their public invite bundle.
     public string? GroupId { get; set; }

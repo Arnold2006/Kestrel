@@ -253,7 +253,7 @@ public class ProfileAvatarTests
     }
 
     [Fact]
-    public async Task InvalidOwnAvatarIsClearedInsteadOfSent()
+    public async Task ProfileRevisionChangesThroughCoreProfileFlow()
     {
         using var relay = new FakeRelay();
         using var alice = NewUser("Alice", relay.BaseUrl);
@@ -261,17 +261,274 @@ public class ProfileAvatarTests
         await alice.Messenger.EnsureMailboxAsync();
         await bob.Messenger.EnsureMailboxAsync();
         var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+        Assert.Equal(0, alice.Account.ProfileRevision);
+
+        // Set a picture through the Core profile update path.
+        var first = FakeJpeg(11);
+        var firstId = alice.Store.SetOwnAvatar(alice.Media, first);
+        Assert.Equal(1, alice.Account.ProfileRevision);
+        Assert.Equal(firstId, alice.Account.AvatarId);
+        Assert.True(bobInAlice.ProfilePending);
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.False(bobInAlice.ProfilePending);
+        await bob.Messenger.ReceiveAsync();
+        Assert.Equal(firstId, aliceInBob.AvatarVersion);
+        Assert.Equal(1, aliceInBob.AvatarRevision);
+        Assert.Equal(first, bob.Media.Read(aliceInBob.AvatarId));
+
+        // Replace the picture through the same path.
+        var second = FakeJpeg(12);
+        var secondId = alice.Store.SetOwnAvatar(alice.Media, second);
+        Assert.Equal(2, alice.Account.ProfileRevision);
+        Assert.NotEqual(firstId, secondId);
+        Assert.False(alice.Media.Exists(firstId));
+        Assert.True(bobInAlice.ProfilePending);
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        await bob.Messenger.ReceiveAsync();
+        Assert.Equal(secondId, aliceInBob.AvatarVersion);
+        Assert.Equal(2, aliceInBob.AvatarRevision);
+        Assert.Equal(second, bob.Media.Read(aliceInBob.AvatarId));
+
+        // Remove the picture through the Core removal path.
+        Assert.True(alice.Store.RemoveOwnAvatar(alice.Media));
+        Assert.Equal(3, alice.Account.ProfileRevision);
+        Assert.Equal("", alice.Account.AvatarId);
+        Assert.False(alice.Media.Exists(secondId));
+        Assert.True(bobInAlice.ProfilePending);
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        await bob.Messenger.ReceiveAsync();
+        Assert.Equal("", aliceInBob.AvatarId);
+        Assert.Equal("", aliceInBob.AvatarVersion);
+        Assert.Equal(3, aliceInBob.AvatarRevision);
+
+        // Removing an empty picture changes nothing.
+        Assert.False(alice.Store.RemoveOwnAvatar(alice.Media));
+        Assert.Equal(3, alice.Account.ProfileRevision);
+
+        // Removing the own picture link in the Gallery also bumps the revision
+        // and marks contacts to get the update.
+        var thirdId = alice.Store.SetOwnAvatar(alice.Media, FakeJpeg(13));
+        Assert.Equal(4, alice.Account.ProfileRevision);
+        var removed = alice.Store.RemoveMediaReferences(thirdId);
+        Assert.True(removed.OwnAvatar);
+        Assert.Equal(5, alice.Account.ProfileRevision);
+        Assert.Equal("", alice.Account.AvatarId);
+        Assert.True(bobInAlice.ProfilePending);
+    }
+
+    [Fact]
+    public async Task StaleProfileUpdateDoesNotRemoveNewerAvatar()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var avatar = FakeJpeg(6);
+        var avatarId = Bytes.BytesToHex(Bytes.Random(16));
+        alice.Media.Save(avatarId, avatar);
+        alice.Account.AvatarId = avatarId;
+        alice.Account.ProfileRevision = 1;
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        Assert.Equal(avatarId, aliceInBob.AvatarVersion);
+        Assert.Equal(1, aliceInBob.AvatarRevision);
+        var savedId = aliceInBob.AvatarId;
+
+        // An older empty profile update arrives late. The newer picture stays.
+        alice.Account.AvatarId = "";
+        alice.Account.ProfileRevision = 0;
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        Assert.Equal(avatarId, aliceInBob.AvatarVersion);
+        Assert.Equal(savedId, aliceInBob.AvatarId);
+        Assert.Equal(avatar, bob.Media.Read(savedId));
+
+        // A newer empty profile update removes the picture.
+        alice.Account.ProfileRevision = 2;
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        Assert.Equal("", aliceInBob.AvatarId);
+        Assert.Equal("", aliceInBob.AvatarVersion);
+        Assert.Equal(2, aliceInBob.AvatarRevision);
+        Assert.False(bob.Media.Exists(savedId));
+    }
+
+    [Fact]
+    public async Task MissingAvatarIsRequestedAndRestored()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        // Alice has a picture. Bob lost his local copy, as after the old bug.
+        var avatar = FakeJpeg(9);
+        var avatarId = Bytes.BytesToHex(Bytes.Random(16));
+        alice.Media.Save(avatarId, avatar);
+        alice.Account.AvatarId = avatarId;
+        alice.Account.ProfileRevision = 1;
+        Assert.Equal("", aliceInBob.AvatarId);
+        Assert.Equal(0, aliceInBob.AvatarRevision);
+
+        Assert.Equal(1, await bob.Messenger.SendMissingProfileRequestsAsync());
+        Assert.Equal(0, await bob.Messenger.SendMissingProfileRequestsAsync());
+        Assert.Empty((await alice.Messenger.ReceiveAsync()).Messages);
+        Assert.True(bobInAlice.ProfilePending);
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.False(bobInAlice.ProfilePending);
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        Assert.Equal(avatarId, aliceInBob.AvatarVersion);
+        Assert.Equal(1, aliceInBob.AvatarRevision);
+        Assert.Equal(avatar, bob.Media.Read(aliceInBob.AvatarId));
+    }
+
+    [Fact]
+    public async Task PictureRemovalIsNotUndoneByProfileRequest()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var avatar = FakeJpeg(10);
+        var avatarId = Bytes.BytesToHex(Bytes.Random(16));
+        alice.Media.Save(avatarId, avatar);
+        alice.Account.AvatarId = avatarId;
+        alice.Account.ProfileRevision = 1;
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        await bob.Messenger.ReceiveAsync();
+
+        // Alice removes her picture with a newer revision.
+        alice.Account.AvatarId = "";
+        alice.Account.ProfileRevision = 2;
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        await bob.Messenger.ReceiveAsync();
+        Assert.Equal("", aliceInBob.AvatarId);
+        Assert.Equal(2, aliceInBob.AvatarRevision);
+
+        // Bob does not ask for a picture after the recorded removal.
+        Assert.Equal(0, await bob.Messenger.SendMissingProfileRequestsAsync());
+    }
+
+    [Fact]
+    public async Task SameProfileRepairsDamagedLocalAvatar()
+    {
+        using var relay = new FakeRelay();
+        var now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
+        using var alice = NewUser("Alice", relay.BaseUrl, () => now);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var avatar = FakeJpeg(7);
+        var avatarId = Bytes.BytesToHex(Bytes.Random(16));
+        alice.Media.Save(avatarId, avatar);
+        alice.Account.AvatarId = avatarId;
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        await bob.Messenger.ReceiveAsync();
+        var damagedId = aliceInBob.AvatarId;
+        Assert.NotEmpty(damagedId);
+
+        // Damage the local copy, then get the same profile picture again.
+        bob.Media.Save(damagedId, Encoding.UTF8.GetBytes("damaged local avatar"));
+        now += TimeSpan.FromSeconds(10);
+        bobInAlice.ProfilePending = true;
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.Empty((await bob.Messenger.ReceiveAsync()).Messages);
+        Assert.Equal(avatarId, aliceInBob.AvatarVersion);
+        Assert.NotEqual(damagedId, aliceInBob.AvatarId);
+        Assert.Equal(avatar, bob.Media.Read(aliceInBob.AvatarId));
+        Assert.False(bob.Media.Exists(damagedId));
+    }
+
+    [Fact]
+    public async Task TransientAvatarReadKeepsOwnAvatarAndRetries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var relay = new FakeRelay();
+        var now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
+        using var alice = NewUser("Alice", relay.BaseUrl, () => now);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var aliceInBob = AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+
+        var avatar = FakeJpeg(8);
+        var avatarId = Bytes.BytesToHex(Bytes.Random(16));
+        alice.Media.Save(avatarId, avatar);
+        alice.Account.AvatarId = avatarId;
+        bobInAlice.ProfilePending = true;
+
+        var path = Path.Combine(alice.Dir, "media", avatarId + ".kmedia");
+        using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(0, await alice.Messenger.SendPendingProfilesAsync());
+            Assert.Equal(avatarId, alice.Account.AvatarId);
+            Assert.True(bobInAlice.ProfilePending);
+            Assert.Empty(relay.Deposited);
+        }
+
+        now += TimeSpan.FromSeconds(10);
+        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.Equal(avatarId, alice.Account.AvatarId);
+        Assert.False(bobInAlice.ProfilePending);
+        await bob.Messenger.ReceiveAsync();
+        Assert.Equal(avatarId, aliceInBob.AvatarVersion);
+        Assert.Equal(avatar, bob.Media.Read(aliceInBob.AvatarId));
+    }
+
+    [Fact]
+    public async Task InvalidOwnAvatarIsClearedInsteadOfSent()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        using var carol = NewUser("Carol", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        await carol.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(bob.Account).ToCode()), "Bob");
+        var carolInAlice = AddContact(alice.Store, Invite.Parse(AccountFactory.MakeInvite(carol.Account).ToCode()), "Carol");
         AddContact(bob.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
+        AddContact(carol.Store, Invite.Parse(AccountFactory.MakeInvite(alice.Account).ToCode()), "Alice");
 
         var id = Bytes.BytesToHex(Bytes.Random(16));
         alice.Media.Save(id, Encoding.UTF8.GetBytes("this is not an image"));
         alice.Account.AvatarId = id;
         bobInAlice.ProfilePending = true;
-        Assert.Equal(1, await alice.Messenger.SendPendingProfilesAsync());
+        Assert.False(carolInAlice.ProfilePending);
+        Assert.Equal(2, await alice.Messenger.SendPendingProfilesAsync());
         Assert.Equal("", alice.Account.AvatarId);
+        Assert.Equal(1, alice.Account.ProfileRevision);
+        Assert.False(bobInAlice.ProfilePending);
+        Assert.False(carolInAlice.ProfilePending);
 
         await bob.Messenger.ReceiveAsync();
+        await carol.Messenger.ReceiveAsync();
         Assert.Equal("", bob.Store.Contacts[0].AvatarId);
+        Assert.Equal("", carol.Store.Contacts[0].AvatarId);
+        Assert.Equal(1, bob.Store.Contacts[0].AvatarRevision);
+        Assert.Equal(1, carol.Store.Contacts[0].AvatarRevision);
     }
 }
 

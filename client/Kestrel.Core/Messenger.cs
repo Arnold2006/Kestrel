@@ -132,6 +132,9 @@ public sealed class Messenger
     private readonly Dictionary<string, DateTimeOffset> _requestRetryAfter = new();
     private readonly Dictionary<string, int> _profileFailures = new();
     private readonly Dictionary<string, DateTimeOffset> _profileRetryAfter = new();
+    private readonly HashSet<string> _missingProfileRequested = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _profileRequestFailures = new();
+    private readonly Dictionary<string, DateTimeOffset> _profileRequestRetryAfter = new();
     private readonly Dictionary<string, int> _groupFailures = new();
     private readonly Dictionary<string, DateTimeOffset> _groupRetryAfter = new();
     private readonly Func<DateTimeOffset> _now;
@@ -940,14 +943,15 @@ public sealed class Messenger
             {
                 try { avatar = _media.Read(avatarId); }
                 catch (MediaStoreException) { avatar = null; }
-                catch (IOException) { avatar = null; }
+                // A temporary file read error must keep the picture. Let the
+                // caller retry later instead of clearing your profile.
             }
             if (avatar is null || avatar.Length == 0 || avatar.Length > AvatarLimits.MaxBytes ||
                 !AvatarLimits.IsValidImage(avatar))
             {
                 avatar = null;
                 avatarId = "";
-                Account.AvatarId = "";
+                _store.RemoveOwnAvatar(_media);
             }
         }
 
@@ -958,6 +962,7 @@ public sealed class Messenger
             Timestamp = _now().ToUnixTimeSeconds(),
             AvatarId = avatarId,
             Avatar = avatar,
+            ProfileRevision = Account.ProfileRevision,
         });
         await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
         contact.ProfilePending = false;
@@ -991,6 +996,48 @@ public sealed class Messenger
                 _profileFailures[contact.Id] = failures;
                 var seconds = Math.Min(300, 4 * Math.Pow(2, Math.Min(failures - 1, 7)));
                 _profileRetryAfter[contact.Id] = now + TimeSpan.FromSeconds(seconds);
+            }
+        }
+        return sent;
+    }
+
+    /// <summary>Ask contacts for their picture when this copy is missing or damaged.
+    /// Returns how many requests were sent. Call it under the send lock.</summary>
+    public async Task<int> SendMissingProfileRequestsAsync(CancellationToken ct = default)
+    {
+        var sent = 0;
+        var now = _now();
+        foreach (var contact in _store.Contacts.ToList())
+        {
+            if (contact.GroupOnly || _missingProfileRequested.Contains(contact.Id)) continue;
+            var hasId = !string.IsNullOrWhiteSpace(contact.AvatarId);
+            if (hasId && AvatarFileIsValid(contact.AvatarId)) continue;
+            // A stored revision with no picture is a real removal, not a missing copy.
+            if (!hasId && contact.AvatarRevision > 0) continue;
+            if (_profileRequestRetryAfter.TryGetValue(contact.Id, out var retryAt) && now < retryAt) continue;
+            try
+            {
+                var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+                {
+                    Type = "profile_request",
+                    Timestamp = _now().ToUnixTimeSeconds(),
+                });
+                await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
+                _missingProfileRequested.Add(contact.Id);
+                _profileRequestFailures.Remove(contact.Id);
+                _profileRequestRetryAfter.Remove(contact.Id);
+                sent++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                var failures = _profileRequestFailures.TryGetValue(contact.Id, out var n) ? n + 1 : 1;
+                _profileRequestFailures[contact.Id] = failures;
+                var seconds = Math.Min(300, 4 * Math.Pow(2, Math.Min(failures - 1, 7)));
+                _profileRequestRetryAfter[contact.Id] = now + TimeSpan.FromSeconds(seconds);
             }
         }
         return sent;
@@ -1327,6 +1374,12 @@ public sealed class Messenger
             HandleProfile(contact, envelope);
             return;
         }
+        if (envelope.Type == "profile_request")
+        {
+            // The contact has no usable copy of your picture. Send it again.
+            if (!string.IsNullOrWhiteSpace(Account.AvatarId)) contact.ProfilePending = true;
+            return;
+        }
         if (envelope.Type == "media_chunk")
         {
             HandleMediaChunkCore(contact, null, envelope, state.NewPackets, state.NewGroupMessages, state);
@@ -1649,12 +1702,16 @@ public sealed class Messenger
     private void HandleProfile(Contact contact, ChatEnvelope env)
     {
         if (_media is null) return;
+        var revision = env.ProfileRevision;
+        if (revision < contact.AvatarRevision)
+            return; // An older profile update arrived late. Keep the newer copy.
         var version = env.AvatarId ?? "";
         if (version.Length == 0)
         {
             var old = contact.AvatarId ?? "";
             contact.AvatarId = "";
             contact.AvatarVersion = "";
+            if (revision > contact.AvatarRevision) contact.AvatarRevision = revision;
             if (old.Length > 0) DeleteMediaIfUnused(old);
             return;
         }
@@ -1663,8 +1720,11 @@ public sealed class Messenger
         if (!AvatarLimits.IsValidImage(data)) return;
         version = version.ToLowerInvariant();
         if (string.Equals(contact.AvatarVersion, version, StringComparison.OrdinalIgnoreCase) &&
-            !string.IsNullOrEmpty(contact.AvatarId) && _media.Exists(contact.AvatarId))
+            !string.IsNullOrEmpty(contact.AvatarId) && AvatarFileIsValid(contact.AvatarId))
+        {
+            if (revision > contact.AvatarRevision) contact.AvatarRevision = revision;
             return;
+        }
 
         var localId = Bytes.BytesToHex(Bytes.Random(16));
         try
@@ -1678,8 +1738,16 @@ public sealed class Messenger
         var previous = contact.AvatarId ?? "";
         contact.AvatarId = localId;
         contact.AvatarVersion = version;
+        if (revision > contact.AvatarRevision) contact.AvatarRevision = revision;
         if (previous.Length > 0 && !string.Equals(previous, localId, StringComparison.OrdinalIgnoreCase))
             DeleteMediaIfUnused(previous);
+    }
+
+    private bool AvatarFileIsValid(string mediaId)
+    {
+        if (_media is null) return false;
+        try { return AvatarLimits.IsValidImage(_media.Read(mediaId)); }
+        catch { return false; }
     }
 
     private void DeleteMediaIfUnused(string mediaId)

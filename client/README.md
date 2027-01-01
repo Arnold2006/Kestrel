@@ -6,6 +6,13 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.20:** Contact pictures that went missing can now come back. Kestrel
+  asks a contact for the picture again when the local copy is missing or
+  damaged, and the contact sends it again. A late older profile update no
+  longer replaces a newer picture. A temporary file read error no longer
+  clears your own picture. The About window now also shows the versions of
+  the libraries Kestrel uses. The client and MSI version now comes from one
+  place. The server did not change.
 - **0.9.19:** Kestrel now runs on .NET 10 LTS. The MSI includes the
   .NET 10 runtime, so users do not need to install .NET. You can install
   0.9.19 over 0.9.18; your data stays. The build now uses only nuget.org
@@ -99,16 +106,18 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.19-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.20-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
-internet. The build script also checks the MSI tables: the data folder
-component is permanent, and no installed file, copy or remove rule
-touches the data folder or `kestrel.vault`. It also checks that the MSI
-includes `tor.exe`, `geoip` and `geoip6`.
+internet. The client and MSI version is set once in
+`Directory.Build.props`. The build script checks that the published
+`Kestrel.exe` and `Kestrel.Core.dll` have that file version, and checks
+the MSI tables: the data folder component is permanent, and no installed
+file, copy or remove rule touches the data folder or `kestrel.vault`. It
+also checks that the MSI includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.19-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.20-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -245,7 +254,8 @@ The app needs an internet connection.
   makes a 256 x 256 JPEG up to 128 KB and seals it in your media folder.
   Kestrel sends it to each contact as a sealed profile update. A new contact
   gets it after your contact request. When you change or remove the picture,
-  Kestrel sends a new update. The contact list and the top bar show the
+  Kestrel sends a new update. A contact with a missing picture asks for it
+  again. The contact list and the top bar show the
   picture, or the first letter of the name when there is no picture.
 - Contact list: each contact shows a small avatar or initial, the name and a
   status line. Kestrel asks the server status endpoint about each contact.
@@ -309,8 +319,8 @@ The app needs an internet connection.
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
 - Message priority: Kestrel marks text messages, group text, contact
-  requests, profile pictures, group invites and group leave notices as high
-  priority. The first packet of a new chat session is also high priority,
+  requests, profile pictures, profile requests, group invites and group
+  leave notices as high priority. The first packet of a new chat session is also high priority,
   because it carries the keys needed to open the next packets. File chunks use
   normal priority. The server sends high-priority packets before normal ones,
   so a short message does not wait behind a large file in the queue. Each
@@ -388,8 +398,9 @@ The app needs an internet connection.
   Delete asks first, then removes the message from the chat and deletes the
   sealed `.kmedia` file from your user folder. The other person keeps
   their own copy.
-- About: click **About** in the top bar to see the Kestrel version number.
-  The login and create-user screens also have an **About Kestrel** button.
+- About: click **About** in the top bar to see the Kestrel version number
+  and the versions of the libraries it uses. The login and create-user
+  screens also have an **About Kestrel** button.
 - Gallery: click **Gallery** in the top bar to see all sealed media files in
   your user folder, including files that no chat message uses. Each row shows
   the file name, type, size, date and where it is used (chat, group or profile
@@ -453,6 +464,10 @@ The app needs an internet connection.
   picture is sent after the contact request, the receiver gets the same
   bytes with no chat message, changes and removal update the contact, and
   old sealed avatar files are removed. An invalid own avatar is cleared.
+  An older profile update that arrives late keeps the newer picture, a
+  missing or damaged local avatar is requested again and restored, each
+  picture change or removal in Core bumps the profile revision, and a
+  temporary read error keeps the own avatar for a later retry.
 - Heartbeat and presence: jitter range, online status after heartbeat,
   last seen time after an old heartbeat, and unknown status for a missing
   mailbox.

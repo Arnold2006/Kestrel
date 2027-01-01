@@ -24,6 +24,8 @@ public sealed class AccountData
     public string OneTimePreKeySecret { get; set; } = "";
     /// <summary>Media ID of the profile picture in this user's sealed media folder. Empty means no picture.</summary>
     public string AvatarId { get; set; } = "";
+    /// <summary>Increases on each profile picture change or removal. Orders profile updates.</summary>
+    public long ProfileRevision { get; set; }
     /// <summary>Accepted PreKey headers. A hash is kept while its one-time prekey is accepted.</summary>
     public List<SeenPreKey> SeenPreKeys { get; set; } = new();
     /// <summary>One-time prekeys used before the current one, so old invite codes still work.</summary>
@@ -84,6 +86,8 @@ public sealed class Contact
     public string AvatarId { get; set; } = "";
     /// <summary>The contact's profile picture ID that this copy matches.</summary>
     public string AvatarVersion { get; set; } = "";
+    /// <summary>The contact's profile revision of the picture copy, or of the last removal.</summary>
+    public long AvatarRevision { get; set; }
     /// <summary>True while Kestrel must send your profile picture to this contact.</summary>
     public bool ProfilePending { get; set; }
     /// <summary>True for a group member kept only to seal group traffic. Not shown as a contact.</summary>
@@ -384,6 +388,54 @@ public sealed class StoreData
         return false;
     }
 
+    /// <summary>Save a new profile picture, bump the profile revision, and mark contacts to get the update.</summary>
+    public string SetOwnAvatar(MediaStore media, byte[] picture)
+    {
+        if (Account is null) throw new InvalidOperationException("No account loaded.");
+        if (media is null) throw new ArgumentNullException(nameof(media));
+        if (!AvatarLimits.IsValidImage(picture))
+            throw new ArgumentException("The profile picture is not a valid image.");
+        var newId = Bytes.BytesToHex(Bytes.Random(16));
+        media.Save(newId, picture);
+        var old = Account.AvatarId ?? "";
+        Account.AvatarId = newId;
+        Account.ProfileRevision++;
+        if (old.Length > 0 && !IsMediaUsed(old))
+        {
+            try { media.Delete(old); } catch { /* best effort */ }
+        }
+        MarkContactsProfilePending();
+        return newId;
+    }
+
+    /// <summary>Remove your profile picture, bump the profile revision, and mark contacts to get the update.</summary>
+    public bool RemoveOwnAvatar(MediaStore media)
+    {
+        if (Account is null) throw new InvalidOperationException("No account loaded.");
+        if (media is null) throw new ArgumentNullException(nameof(media));
+        var old = Account.AvatarId ?? "";
+        if (!ClearOwnAvatar()) return false;
+        if (!IsMediaUsed(old))
+        {
+            try { media.Delete(old); } catch { /* best effort */ }
+        }
+        return true;
+    }
+
+    private bool ClearOwnAvatar()
+    {
+        if (Account is null || string.IsNullOrEmpty(Account.AvatarId)) return false;
+        Account.AvatarId = "";
+        Account.ProfileRevision++;
+        MarkContactsProfilePending();
+        return true;
+    }
+
+    private void MarkContactsProfilePending()
+    {
+        foreach (var c in Contacts.Where(c => !c.GroupOnly)) c.ProfilePending = true;
+    }
+
     /// <summary>
     /// Remove every chat message and profile picture link that points to one media file.
     /// The caller deletes the sealed file and saves the store.
@@ -395,7 +447,7 @@ public sealed class StoreData
         var ownAvatar = false;
         if (Account is not null && SameMediaId(Account.AvatarId, id))
         {
-            Account.AvatarId = "";
+            ClearOwnAvatar();
             ownAvatar = true;
         }
         var contactAvatars = 0;
