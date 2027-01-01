@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <!-- Lock exact package versions and content hashes in packages.lock.json.
+         See client/check-packages.ps1 for the lock refresh command. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode>true</RestoreLockedMode>
+  </PropertyGroup>
+</Project>
