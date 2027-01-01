@@ -6,13 +6,14 @@ cannot read them.
 
 ## Release notes
 
-- **Unreleased:** Kestrel now runs on .NET 10 LTS. The MSI includes the
-  .NET 10 runtime, so users do not need to install .NET. The build now
-  uses only nuget.org and locks exact package versions and hashes; a
-  separate `check-packages.ps1` script reports outdated and vulnerable
-  packages. The build also verifies the bundled `tor.exe`, `geoip` and
-  `geoip6` files against the official Tor expert bundle 16.0.4
-  checksums. The server did not change.
+- **0.9.19:** Kestrel now runs on .NET 10 LTS. The MSI includes the
+  .NET 10 runtime, so users do not need to install .NET. You can install
+  0.9.19 over 0.9.18; your data stays. The build now uses only nuget.org
+  and locks exact package versions and hashes; a separate
+  `check-packages.ps1` script reports outdated and vulnerable packages.
+  The build also verifies the bundled `tor.exe`, `geoip` and `geoip6`
+  files against the official Tor expert bundle 16.0.4 checksums. The
+  server did not change.
 - **0.9.18:** Login now opens your local user folder first and starts Tor
   and the server check in the background. You can read your saved messages
   and media while the server is offline. The **Send** button and the **+**
@@ -98,7 +99,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.18-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.19-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
@@ -107,7 +108,7 @@ includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.18-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.19-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.

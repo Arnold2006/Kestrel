@@ -1,4 +1,7 @@
-param([Parameter(Mandatory = $true)][string]$MsiPath)
+param(
+    [Parameter(Mandatory = $true)][string]$MsiPath,
+    [string]$Version = ""
+)
 $ErrorActionPreference = "Stop"
 
 function Fail([string]$message) {
@@ -9,6 +12,17 @@ if (-not (Test-Path -LiteralPath $MsiPath)) { Fail "MSI not found: $MsiPath" }
 $fullPath = (Resolve-Path -LiteralPath $MsiPath).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.OpenDatabase($fullPath, 0)
+
+if ($Version) {
+    $view = $db.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
+    $view.Execute()
+    $record = $view.Fetch()
+    $actualVersion = ""
+    if ($null -ne $record) { $actualVersion = [string]$record.StringData(1) }
+    if ($actualVersion -ne $Version) {
+        Fail ("the MSI ProductVersion is " + $actualVersion + ", expected " + $Version + ".")
+    }
+}
 
 $tables = @()
 $view = $db.OpenView("SELECT Name FROM _Tables")

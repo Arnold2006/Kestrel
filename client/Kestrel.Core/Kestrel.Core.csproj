@@ -4,9 +4,9 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>0.9.18</Version>
-    <FileVersion>0.9.18.0</FileVersion>
-    <InformationalVersion>0.9.18</InformationalVersion>
+    <Version>0.9.19</Version>
+    <FileVersion>0.9.19.0</FileVersion>
+    <InformationalVersion>0.9.19</InformationalVersion>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <!-- DPAPI is Windows-only. Kestrel is a Windows 11 client. -->
     <NoWarn>$(NoWarn);CA1416</NoWarn>
