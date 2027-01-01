@@ -6,6 +6,9 @@ cannot read them.
 
 ## Release notes
 
+- **Unreleased:** Kestrel now runs on .NET 10 LTS. The MSI includes the
+  .NET 10 runtime, so users do not need to install .NET. The server did
+  not change.
 - **0.9.18:** Login now opens your local user folder first and starts Tor
   and the server check in the background. You can read your saved messages
   and media while the server is offline. The **Send** button and the **+**
@@ -58,14 +61,16 @@ cannot read them.
 
 ## Build and test
 
-You need the .NET 8 SDK, WiX 5 and the WiX UI extension. The Tor files
-are not in git: put `tor.exe`, `geoip` and `geoip6` from the Tor expert
-bundle 16.0.4 in `Kestrel.App/Tor/` before you build.
+You need the .NET 10 SDK, WiX 5 and the WiX UI extension. Install WiX
+once:
 
 ```
 dotnet tool install --global wix --version 5.*
 wix extension add -g WixToolset.UI.wixext/5.0.2
 ```
+
+The Tor files are not in git: put `tor.exe`, `geoip` and `geoip6` from
+the Tor expert bundle 16.0.4 in `Kestrel.App/Tor/` before you build.
 
 One script runs the tests, publishes the app and builds the installer
 MSI:

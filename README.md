@@ -166,7 +166,7 @@ API v1 and the packet format.
 
 ## Quick start
 
-Client (needs .NET 8 SDK, WiX 5 and the Tor expert bundle 16.0.4 files in
+Client (needs .NET 10 SDK, WiX 5 and the Tor expert bundle 16.0.4 files in
 `client/Kestrel.App/Tor/`):
 
 ```

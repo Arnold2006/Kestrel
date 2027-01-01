@@ -11,7 +11,9 @@ try {
 
     $publish = Join-Path $root "publish"
     if (Test-Path $publish) { Remove-Item $publish -Recurse -Force }
-    dotnet publish "Kestrel.App\Kestrel.App.csproj" -c Release -r win-x64 --self-contained true -o "$publish"
+    # Kestrel.App pins RuntimeIdentifier win-x64 and SelfContained true.
+    # Do not pass -r here; it would apply to Kestrel.Core and break its lock file.
+    dotnet publish "Kestrel.App\Kestrel.App.csproj" -c Release -o "$publish"
     if ($LASTEXITCODE -ne 0) { throw "Publish failed." }
 
     $payload = Join-Path $root "installer\payload"
