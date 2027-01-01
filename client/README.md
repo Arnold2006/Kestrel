@@ -6,6 +6,10 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.21:** Internal cleanup only. Incoming message handling now uses its
+  own class, and retry waits now use one shared helper. Messages, contacts,
+  pictures, protocol and retry timing stay the same. The server did not
+  change.
 - **0.9.20:** Contact pictures that went missing can now come back. Kestrel
   asks a contact for the picture again when the local copy is missing or
   damaged, and the contact sends it again. A late older profile update no
@@ -106,7 +110,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.20-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.21-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The client and MSI version is set once in
 `Directory.Build.props`. The build script checks that the published
@@ -117,7 +121,7 @@ also checks that the MSI includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.20-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.21-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
