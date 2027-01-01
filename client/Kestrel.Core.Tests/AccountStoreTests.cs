@@ -365,6 +365,106 @@ public class AccountStoreTests
         finally { Directory.Delete(baseDir, true); }
     }
 
+    [Fact]
+    public void DeleteAccountRemovesTheWholeUserFolder()
+    {
+        var baseDir = TempDir();
+        try
+        {
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var dir = created.Account.FolderPath;
+            File.WriteAllText(Path.Combine(dir, "extra.txt"), "x");
+            created.Vault.Lock();
+
+            var result = AccountStore.DeleteAccount(baseDir, "alice");
+
+            Assert.True(result.CleanupComplete);
+            Assert.False(Directory.Exists(dir));
+            Assert.False(AccountStore.AccountExists(baseDir, "Alice"));
+            Assert.Empty(Directory.GetDirectories(baseDir));
+            using var again = AccountStore.CreateAccount(baseDir, "Alice", "new passphrase", memoryKb: 4096, iterations: 1);
+            Assert.True(AccountStore.AccountExists(baseDir, "Alice"));
+        }
+        finally { Directory.Delete(baseDir, true); }
+    }
+
+    [Fact]
+    public void DeleteAccountRefusesAnOpenUser()
+    {
+        var baseDir = TempDir();
+        CreatedAccount? created = null;
+        try
+        {
+            created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var folder = created.Account.FolderPath;
+            var path = Path.Combine(folder, "kestrel.vault");
+            var before = ReadVaultFile(path);
+
+            var ex = Assert.Throws<VaultException>(() => AccountStore.DeleteAccount(baseDir, "Alice"));
+            Assert.Contains("another Kestrel window", ex.Message);
+            Assert.True(File.Exists(path));
+            Assert.Equal(before, ReadVaultFile(path));
+
+            // The open session can check the passphrase without changing the vault.
+            Assert.True(created.Vault.CheckPassphrase("alice passphrase"));
+            Assert.False(created.Vault.CheckPassphrase("wrong passphrase"));
+            Assert.Equal(before, ReadVaultFile(path));
+
+            created.Vault.Lock();
+            var result = AccountStore.DeleteAccount(baseDir, "Alice");
+            Assert.True(result.CleanupComplete);
+            Assert.False(Directory.Exists(folder));
+        }
+        finally
+        {
+            created?.Vault.Lock();
+            if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true);
+        }
+    }
+
+    [Fact]
+    public void DeleteAccountDoesNotFollowLinksInTheUserFolder()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var baseDir = TempDir();
+        var outside = TempDir();
+        try
+        {
+            using var created = AccountStore.CreateAccount(baseDir, "Alice", "alice passphrase", memoryKb: 4096, iterations: 1);
+            var outsideFile = Path.Combine(outside, "keep.txt");
+            File.WriteAllText(outsideFile, "keep");
+            var link = Path.Combine(created.Account.FolderPath, "media-link");
+            var psi = new ProcessStartInfo("cmd.exe")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add("mklink");
+            psi.ArgumentList.Add("/J");
+            psi.ArgumentList.Add(link);
+            psi.ArgumentList.Add(outside);
+            using (var process = Process.Start(psi))
+            {
+                Assert.NotNull(process);
+                Assert.True(process!.WaitForExit(10000));
+                Assert.Equal(0, process.ExitCode);
+            }
+            created.Vault.Lock();
+
+            var result = AccountStore.DeleteAccount(baseDir, "Alice");
+
+            Assert.True(result.CleanupComplete);
+            Assert.False(Directory.Exists(created.Account.FolderPath));
+            Assert.Equal("keep", File.ReadAllText(outsideFile));
+        }
+        finally
+        {
+            try { Directory.Delete(baseDir, true); } catch { /* best effort */ }
+            try { Directory.Delete(outside, true); } catch { /* best effort */ }
+        }
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("   ")]

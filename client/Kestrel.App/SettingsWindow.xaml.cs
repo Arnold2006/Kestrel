@@ -7,6 +7,7 @@ namespace Kestrel.App;
 public partial class SettingsWindow : Window
 {
     public AppSettings Result { get; private set; }
+    public bool DeleteAccountRequested { get; private set; }
 
     public SettingsWindow(AppSettings current)
     {
@@ -38,6 +39,12 @@ public partial class SettingsWindow : Window
             RelayUrl = url,
         };
         DialogResult = true;
+    }
+
+    private void DeleteAccountButton_Click(object sender, RoutedEventArgs e)
+    {
+        DeleteAccountRequested = true;
+        DialogResult = false;
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)

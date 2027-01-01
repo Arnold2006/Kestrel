@@ -1968,7 +1968,13 @@ public partial class MainWindow : Window
     {
         if (_store is null || _vault is null) return;
         var win = new SettingsWindow(_settings) { Owner = this };
-        if (win.ShowDialog() != true) return;
+        var accepted = win.ShowDialog();
+        if (win.DeleteAccountRequested)
+        {
+            await DeleteAccountAsync();
+            return;
+        }
+        if (accepted != true) return;
         try
         {
             win.Result.Save(_dataDir);
@@ -1988,6 +1994,71 @@ public partial class MainWindow : Window
     private async void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         await OpenSettingsAsync();
+    }
+
+    private async Task<string?> CheckPassphraseAsync(string passphrase)
+    {
+        var vault = _vault;
+        if (vault is null) return "Account is locked.";
+        try
+        {
+            var ok = await Task.Run(() => vault.CheckPassphrase(passphrase));
+            return ok ? null : "Wrong passphrase.";
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    private async Task DeleteAccountAsync()
+    {
+        if (_store?.Account is null || _vault is null) return;
+        var name = _store.Account.Name;
+        var win = new DeleteAccountWindow(name, CheckPassphraseAsync) { Owner = this };
+        if (win.ShowDialog() != true) return;
+        CloseSessionToLogin();
+        LoginPanel.IsEnabled = false;
+        AccountDeleteResult? result = null;
+        string? error = null;
+        try
+        {
+            // Wait for in-flight receive and send work before the folder goes away.
+            await _netLock.WaitAsync();
+            try
+            {
+                result = await Task.Run(() => AccountStore.DeleteAccount(_rootDataDir, name));
+            }
+            finally
+            {
+                _netLock.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+        }
+        finally
+        {
+            LoginPanel.IsEnabled = true;
+            LoginNameBox.Focus();
+        }
+        if (error is not null)
+        {
+            MessageBox.Show("The account was not deleted: " + error, "Delete account",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (result is { CleanupComplete: false })
+        {
+            MessageBox.Show(
+                $"The account \"{name}\" was deleted from Kestrel, but Kestrel could not remove all its files.\n\n" +
+                $"Close other programs and delete this folder:\n{result.LeftoverFolder}\n\n{result.CleanupError}",
+                "Delete account", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        MessageBox.Show($"The account \"{name}\" was deleted from this computer.", "Delete account",
+            MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private void AboutButton_Click(object sender, RoutedEventArgs e)
@@ -2021,8 +2092,18 @@ public partial class MainWindow : Window
 
     private void LockButton_Click(object sender, RoutedEventArgs e)
     {
+        CloseSessionToLogin();
+    }
+
+    private void CloseSessionToLogin()
+    {
         StopSession();
         StopTor();
+        ResetToLogin();
+    }
+
+    private void ResetToLogin()
+    {
         _syncingSelection = true;
         try
         {

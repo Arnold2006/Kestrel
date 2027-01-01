@@ -32,6 +32,15 @@ public sealed class OpenedAccount : IDisposable
     public void Dispose() => Vault.Dispose();
 }
 
+/// <summary>Result of deleting a Kestrel user from the computer.</summary>
+public sealed class AccountDeleteResult
+{
+    /// <summary>Folder that still holds files when cleanup failed. Empty on success.</summary>
+    public string LeftoverFolder { get; init; } = "";
+    public string CleanupError { get; init; } = "";
+    public bool CleanupComplete => LeftoverFolder.Length == 0;
+}
+
 /// <summary>
 /// Kestrel users live directly in the base data folder, one subfolder per
 /// username: &lt;base&gt;\&lt;username&gt;\kestrel.vault. There is no user list
@@ -232,6 +241,103 @@ public static class AccountStore
         }
 
         throw new VaultException("No user with this name exists on this computer. Check the username or click Create new user.");
+    }
+
+    /// <summary>
+    /// Delete a Kestrel user and its whole folder from the base folder. Stop
+    /// the user session and Tor first. This does not change the server.
+    /// </summary>
+    public static AccountDeleteResult DeleteAccount(string baseDataDir, string userName)
+    {
+        var name = ValidateUserName(userName);
+        var baseDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDataDir));
+        var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(baseDir, name)));
+        if (!string.Equals(Path.GetDirectoryName(dir), baseDir, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The account folder is not inside the data folder.");
+        if (!Directory.Exists(dir))
+            throw new VaultException("No user with this name exists on this computer.");
+        var info = new DirectoryInfo(dir);
+        if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new VaultException("Kestrel cannot delete this user folder because it is a link.");
+        if (!File.Exists(Path.Combine(dir, VaultFileName)))
+            throw new VaultException("No user with this name exists on this computer.");
+
+        // Fail with the usual message when another window still has this user open.
+        var vault = new Vault(Path.Combine(dir, VaultFileName), Path.Combine(dir, LockFileName));
+        try
+        {
+            vault.AcquireSessionLock();
+        }
+        finally
+        {
+            vault.Lock();
+        }
+
+        // Move the folder away first. After this step the user no longer exists,
+        // even when a locked file stops the cleanup of the moved folder.
+        var trash = Path.Combine(baseDir, ".kestrel-deleted-" + Guid.NewGuid().ToString("N"));
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(dir, trash);
+                break;
+            }
+            catch (IOException) when (attempt < 4) { Thread.Sleep(100); }
+            catch (UnauthorizedAccessException) when (attempt < 4) { Thread.Sleep(100); }
+        }
+
+        // Tor may take a moment to release its data folder after it stops.
+        try
+        {
+            DeleteFolderTreeWithRetry(trash);
+            return new AccountDeleteResult();
+        }
+        catch (Exception ex)
+        {
+            return new AccountDeleteResult { LeftoverFolder = trash, CleanupError = ex.Message };
+        }
+    }
+
+    private static void DeleteFolderTreeWithRetry(string dir)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                DeleteFolderTree(dir);
+                return;
+            }
+            catch (IOException) when (attempt < 4) { Thread.Sleep(100); }
+            catch (UnauthorizedAccessException) when (attempt < 4) { Thread.Sleep(100); }
+        }
+    }
+
+    /// <summary>Delete a user folder and its contents without following links.</summary>
+    private static void DeleteFolderTree(string dir)
+    {
+        foreach (var entry in Directory.GetFileSystemEntries(dir))
+        {
+            var attributes = File.GetAttributes(entry);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                if ((attributes & FileAttributes.Directory) != 0)
+                    Directory.Delete(entry, recursive: false);
+                else
+                    File.Delete(entry);
+            }
+            else if ((attributes & FileAttributes.Directory) != 0)
+            {
+                DeleteFolderTree(entry);
+            }
+            else
+            {
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(entry, attributes & ~FileAttributes.ReadOnly);
+                File.Delete(entry);
+            }
+        }
+        Directory.Delete(dir, recursive: false);
     }
 
     private static Vault OpenAndUpgrade(string vaultPath, string passphrase, string lockPath)

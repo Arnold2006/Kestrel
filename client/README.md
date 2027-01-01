@@ -181,6 +181,16 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   window, Kestrel refuses and says the user is open in another window.
   Click **Lock** or close the window to release the lock. Other Kestrel
   users can still run in other windows at the same time.
+- To delete an account, log in, open **Settings**, click **Delete account…**
+  and write your passphrase. Kestrel stops Tor, removes the user folder
+  `<base>\<username>` and returns to the login screen. The account, its
+  contacts, messages, pictures, files, settings and Tor data are removed
+  from this computer. You cannot undo this. The server is not changed:
+  messages and files that wait there are not deleted now and expire after
+  the server time limit (14 days by default). Other people keep their own
+  copies. A new user with the same name starts a new account with new keys.
+  If you forgot your passphrase, close Kestrel and delete the user folder
+  in File Explorer.
 - Each user folder is private to the Windows user who made it, plus
   Windows administrators. Other Windows users on the same computer cannot
   read or change it. New vaults use only the passphrase (Argon2id) and are
@@ -529,6 +539,10 @@ The app needs an internet connection.
   passphrase match. A second login or create for an open user is refused,
   and the vault file stays unchanged. The lock file is private and a
   failed login releases the lock.
+- Account delete: deleting a user removes the whole user folder and lets a
+  new user use the name again; an open user is refused and its vault stays
+  unchanged; links inside the folder are removed without touching their
+  targets; the open vault checks a passphrase without changes.
 
 Run `dotnet test` to check them on your computer.
 

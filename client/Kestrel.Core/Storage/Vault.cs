@@ -469,6 +469,30 @@ public sealed class Vault : IDisposable
         SaveStoreJson(plain);
     }
 
+    /// <summary>
+    /// Check a passphrase against the open vault without changes. Returns
+    /// false for a wrong passphrase. Throws if the account is locked.
+    /// </summary>
+    public bool CheckPassphrase(string passphrase)
+    {
+        if (string.IsNullOrEmpty(passphrase)) return false;
+        lock (this)
+        {
+            if (_dataKey is null) throw new VaultException("Account is locked.");
+            if (string.IsNullOrEmpty(Header.Cipher)) return false;
+            try
+            {
+                var (_, key) = DecodeAndVerify(JsonSerializer.Serialize(Header), passphrase);
+                CryptographicOperations.ZeroMemory(key);
+                return true;
+            }
+            catch (VaultException)
+            {
+                return false;
+            }
+        }
+    }
+
     public string ReadStoreJson()
     {
         if (_dataKey is null) throw new VaultException("Account is locked.");
