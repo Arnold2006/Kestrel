@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Shared client and MSI version. build.ps1 reads this value. -->
-    <Version>0.9.22</Version>
+    <Version>0.9.23</Version>
     <FileVersion>$(Version).0</FileVersion>
     <InformationalVersion>$(Version)</InformationalVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>

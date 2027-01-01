@@ -6,12 +6,18 @@ cannot read them.
 
 ## Release notes
 
-- **Not released yet:** You can now remove a contact from a direct chat
-  with **Remove contact**. The contact gets a sealed notice and no longer
-  sees you in their contact list. If you share a group, you stay in the
-  group. Account deletion now sends removal notices to contacts and leave
-  notices to groups before it deletes the local folder, and it names any
-  contacts it could not tell.
+- **0.9.23:** You can now remove a contact from a direct chat with
+  **Remove contact**. Kestrel asks first, clears the chat, deletes unused
+  sealed media files and sends a sealed notice to the contact. The other
+  person's copy removes you from the contact list and clears the chat. If
+  you share a group, you stay in the group. Account deletion now tells
+  contacts that you removed them and tells group members that you left
+  before it deletes the local folder. If a notice fails, Kestrel names the
+  contacts it could not tell and warns when group notices fail. Older
+  clients ignore the new removal notice. Existing users, messages,
+  contacts and settings stay after the upgrade. The server did not change.
+  The MSI and the app are not signed, so Windows SmartScreen can warn when
+  you download them.
 - **0.9.22:** You can now delete an account from the app. Log in, open
   **Settings**, click **Delete account…** and write your passphrase. Kestrel
   stops Tor, waits for background network work, moves the user folder aside
@@ -127,7 +133,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.22-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.23-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The client and MSI version is set once in
 `Directory.Build.props`. The build script checks that the published
@@ -138,7 +144,7 @@ also checks that the MSI includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.22-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.23-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -205,8 +211,9 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   screen. The account, its contacts, messages, pictures, files, settings
   and Tor data are removed from this computer. You cannot undo this. If
   Tor or the server is not ready, or a notice fails, Kestrel names the
-  contacts and groups it could not tell after it deletes the account.
-  They may still see you as offline or in a group until they remove you.
+  contacts it could not tell and warns when group notices fail after it
+  deletes the account. They may still see you as offline or in a group
+  until they remove you.
   The server is not changed: messages and files that wait there are not
   deleted now and expire after the server time limit (14 days by default).
   Other people keep their own copies. A new user with the same name starts
@@ -581,7 +588,8 @@ The app needs an internet connection.
   new user use the name again; an open user is refused and its vault stays
   unchanged; links inside the folder are removed without touching their
   targets; the open vault checks a passphrase without changes. Deletion
-  notices reach contacts and groups, and failed notices are reported.
+  notices reach contacts and groups. Failed contacts are named and failed
+  group notices are reported.
 
 Run `dotnet test` to check them on your computer.
 
