@@ -14,6 +14,8 @@
             <TextBlock x:Name="AccountText" TextWrapping="Wrap" Foreground="{StaticResource DangerBrush}"
                        Margin="0,10,0,0"/>
             <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,0"
+                       Text="Kestrel tells your contacts that you removed them and tells groups that you left. If Kestrel cannot reach the server, some of them may not get this notice."/>
+            <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,0"
                        Text="Messages and files that are waiting on the server are not deleted now. They expire after the server time limit (14 days by default). Other people keep their own copies."/>
             <TextBlock TextWrapping="Wrap" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,0"
                        Text="You cannot undo this. A new user with the same name starts a new account with new keys."/>

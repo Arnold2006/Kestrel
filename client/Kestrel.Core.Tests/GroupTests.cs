@@ -872,4 +872,247 @@ public class GroupTests
         Assert.Equal(2, group.Members.Count);
         Assert.False(group.HasMember(bob.Account.UserId));
     }
+
+    [Fact]
+    public async Task RemoveContactNotifiesPeerAndClearsChat()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, bob.Account, "Bob");
+        AddContact(bob.Store, alice.Account, "Alice");
+        var image = FakeJpeg(5, 3000);
+        await alice.Messenger.SendMediaAsync(bobInAlice, image, "image", "pic.jpg", "image/jpeg", "Hi");
+        var gotBob = await bob.Messenger.ReceiveAsync();
+        var mediaId = Assert.Single(gotBob.Messages).Message.MediaId;
+        Assert.True(bob.Media.Exists(mediaId));
+        Assert.True(bob.Store.IsMediaUsed(mediaId));
+
+        Assert.True(alice.Store.RemoveContact(bobInAlice));
+        Assert.Empty(alice.Store.Contacts);
+        Assert.Single(alice.Store.PendingContactRemoves);
+        Assert.Empty(bobInAlice.Messages);
+        relay.DepositPriority.Clear();
+        Assert.Equal(1, await alice.Messenger.SendPendingContactRemovesAsync());
+        Assert.Equal(new[] { true }, relay.DepositPriority);
+        Assert.Empty(alice.Store.PendingContactRemoves);
+
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Empty(got.Messages);
+        var removed = Assert.Single(got.RemovedContacts);
+        Assert.Equal("Alice", removed.Name);
+        Assert.Empty(bob.Store.Contacts);
+        Assert.False(bob.Store.IsMediaUsed(mediaId));
+        Assert.False(bob.Media.Exists(mediaId));
+        Assert.Contains(mediaId, got.RemovedMediaIds);
+    }
+
+    [Fact]
+    public async Task RemoveContactInSharedGroupKeepsHiddenPeerAndGroupWorks()
+    {
+        using var s = await MakeGroupAsync();
+        var aliceInBob = s.Bob.Store.Contacts.Single(c => c.UserId == s.Alice.Account.UserId);
+        Assert.False(aliceInBob.GroupOnly);
+
+        Assert.True(s.Bob.Store.RemoveContact(aliceInBob));
+        Assert.True(aliceInBob.GroupOnly);
+        Assert.Equal(2, s.Bob.Store.Contacts.Count);
+        Assert.All(s.Bob.Store.Contacts, c => Assert.True(c.GroupOnly));
+        Assert.Equal(1, await s.Bob.Messenger.SendPendingContactRemovesAsync());
+
+        var aliceGot = await s.Alice.Messenger.ReceiveAsync();
+        var removed = Assert.Single(aliceGot.RemovedContacts);
+        Assert.Equal("Bob", removed.Name);
+        var bobInAlice = s.Alice.Store.Contacts.Single(c => c.UserId == s.Bob.Account.UserId);
+        Assert.True(bobInAlice.GroupOnly);
+        Assert.DoesNotContain(s.Bob.Store.Contacts, c => !c.GroupOnly);
+        Assert.DoesNotContain(s.Alice.Store.Contacts, c =>
+            !c.GroupOnly && c.UserId == s.Bob.Account.UserId);
+        Assert.Equal(3, s.Group.Members.Count);
+
+        var bobGroup = Assert.Single(s.Bob.Store.Groups);
+        var sent = await s.Bob.Messenger.SendGroupTextAsync(bobGroup, "Still here");
+        Assert.Equal(2, sent.Sent);
+        var got = await s.Alice.Messenger.ReceiveAsync();
+        Assert.Equal("Still here", Assert.Single(got.GroupMessages).Message.Text);
+        Assert.Equal("Bob", got.GroupMessages[0].Message.SenderName);
+    }
+
+    [Fact]
+    public async Task PendingContactRemoveRetriesWhenMailboxIsMissing()
+    {
+        using var relay = new FakeRelay();
+        var now = DateTimeOffset.UtcNow;
+        using var alice = NewUser("Alice", relay.BaseUrl, () => now);
+        using var bob = NewUser("Bob", relay.BaseUrl, () => now);
+        await alice.Messenger.EnsureMailboxAsync();
+        // Bob has not opened Kestrel yet, so his mailbox is missing.
+        var bobInAlice = AddContact(alice.Store, bob.Account, "Bob");
+        AddContact(bob.Store, alice.Account, "Alice");
+        Assert.True(alice.Store.RemoveContact(bobInAlice));
+        Assert.Equal(0, await alice.Messenger.SendPendingContactRemovesAsync());
+        Assert.Single(alice.Store.PendingContactRemoves);
+        Assert.Empty(relay.Deposited);
+        // A retry right away waits for the backoff delay.
+        Assert.Equal(0, await alice.Messenger.SendPendingContactRemovesAsync());
+        Assert.Empty(relay.Deposited);
+
+        await bob.Messenger.EnsureMailboxAsync();
+        now += TimeSpan.FromSeconds(10);
+        Assert.Equal(1, await alice.Messenger.SendPendingContactRemovesAsync());
+        Assert.Empty(alice.Store.PendingContactRemoves);
+        Assert.NotEmpty(relay.Deposited);
+
+        var got = await bob.Messenger.ReceiveAsync();
+        Assert.Single(got.RemovedContacts);
+        Assert.Empty(bob.Store.Contacts);
+    }
+
+    [Fact]
+    public async Task AccountDeletionNoticesReachContactsAndGroups()
+    {
+        using var s = await MakeGroupAsync();
+        var result = await s.Alice.Messenger.SendAccountDeletionNoticesAsync();
+        Assert.Equal(2, result.ContactsTotal);
+        Assert.Equal(2, result.ContactsNotified);
+        Assert.Empty(result.FailedContactNames);
+        Assert.Equal(2, result.GroupMembersTotal);
+        Assert.Equal(2, result.GroupMembersNotified);
+        Assert.Empty(result.FailedGroupNames);
+
+        foreach (var member in new[] { s.Bob, s.Cara })
+        {
+            var got = await member.Messenger.ReceiveAsync();
+            Assert.Empty(got.Messages);
+            Assert.Empty(got.GroupMessages);
+            var removed = Assert.Single(got.RemovedContacts);
+            Assert.Equal("Alice", removed.Name);
+            var group = Assert.Single(got.ChangedGroups);
+            Assert.False(group.HasMember(s.Alice.Account.UserId));
+            Assert.Equal(2, group.Members.Count);
+            Assert.DoesNotContain(member.Store.Contacts, c => !c.GroupOnly);
+        }
+
+        // The group still works between the remaining members.
+        var bobGroup = Assert.Single(s.Bob.Store.Groups);
+        var sent = await s.Bob.Messenger.SendGroupTextAsync(bobGroup, "After Alice");
+        Assert.Equal(1, sent.Sent);
+        Assert.Equal(1, sent.Total);
+        var caraGot = await s.Cara.Messenger.ReceiveAsync();
+        Assert.Equal("After Alice", Assert.Single(caraGot.GroupMessages).Message.Text);
+        Assert.Equal("Bob", caraGot.GroupMessages[0].Message.SenderName);
+    }
+
+    [Fact]
+    public async Task AccountDeletionNoticesReportFailures()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await bob.Messenger.EnsureMailboxAsync();
+        // Alice has not opened Kestrel yet, so her mailbox is missing.
+        var aliceInBob = AddContact(bob.Store, alice.Account, "Alice");
+        var group = bob.Messenger.CreateGroup("Friends", new[] { aliceInBob });
+        Assert.Equal("Friends", group.Name);
+
+        var result = await bob.Messenger.SendAccountDeletionNoticesAsync();
+        Assert.Equal(1, result.ContactsTotal);
+        Assert.Equal(0, result.ContactsNotified);
+        Assert.Equal(new[] { "Alice" }, result.FailedContactNames);
+        Assert.Equal(1, result.GroupMembersTotal);
+        Assert.Equal(0, result.GroupMembersNotified);
+        Assert.Equal(new[] { "Friends" }, result.FailedGroupNames);
+    }
+
+    [Fact]
+    public async Task StaleContactRequestDoesNotCancelPendingRemoval()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, bob.Account, "Bob", pending: true);
+        var aliceInBob = AddContact(bob.Store, alice.Account, "Alice");
+        Assert.True(bob.Store.RemoveContact(aliceInBob));
+        Assert.Single(bob.Store.PendingContactRemoves);
+
+        // Alice sends a contact request that was started before the removal.
+        Assert.True(await alice.Messenger.SendContactRequestAsync(bobInAlice));
+        var staleGot = await bob.Messenger.ReceiveAsync();
+        Assert.Empty(staleGot.AddedContacts);
+        Assert.Empty(staleGot.RemovedContacts);
+        Assert.Empty(bob.Store.Contacts);
+        Assert.Single(bob.Store.PendingContactRemoves);
+
+        // Bob's removal notice still goes out when Alice can get packets.
+        await alice.Messenger.EnsureMailboxAsync();
+        Assert.Equal(1, await bob.Messenger.SendPendingContactRemovesAsync());
+        Assert.Empty(bob.Store.PendingContactRemoves);
+        var got = await alice.Messenger.ReceiveAsync();
+        Assert.Equal("Bob", Assert.Single(got.RemovedContacts).Name);
+        Assert.Empty(alice.Store.Contacts);
+    }
+
+    [Fact]
+    public async Task RemovedContactStopsDirectMediaTransfer()
+    {
+        using var relay = new FakeRelay();
+        using var alice = NewUser("Alice", relay.BaseUrl);
+        using var bob = NewUser("Bob", relay.BaseUrl);
+        await alice.Messenger.EnsureMailboxAsync();
+        await bob.Messenger.EnsureMailboxAsync();
+        var bobInAlice = AddContact(alice.Store, bob.Account, "Bob");
+        AddContact(bob.Store, alice.Account, "Alice");
+        var image = FakeJpeg(12, MediaLimits.ChunkBytes + 100);
+        var transfer = alice.Messenger.PrepareMedia(bobInAlice, image, "image", "big.jpg", "image/jpeg");
+        Assert.Equal(2, transfer.TotalChunks);
+        Assert.Null(await alice.Messenger.SendNextMediaChunkAsync(transfer));
+        Assert.Equal(1, transfer.SentChunks);
+        var deposited = relay.Deposited.Count;
+
+        Assert.True(alice.Store.RemoveContact(bobInAlice));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            alice.Messenger.SendNextMediaChunkAsync(transfer));
+        Assert.Equal(deposited, relay.Deposited.Count);
+        Assert.Equal(1, transfer.SentChunks);
+    }
+
+    [Fact]
+    public async Task RemovedContactInSharedGroupStopsDirectMediaTransfer()
+    {
+        using var s = await MakeGroupAsync();
+        var image = FakeJpeg(13, MediaLimits.ChunkBytes + 100);
+        var transfer = s.Alice.Messenger.PrepareMedia(s.BobInAlice, image, "image", "big.jpg", "image/jpeg");
+        Assert.Equal(2, transfer.TotalChunks);
+        Assert.Null(await s.Alice.Messenger.SendNextMediaChunkAsync(transfer));
+        Assert.Equal(1, transfer.SentChunks);
+        var deposited = s.Relay.Deposited.Count;
+
+        Assert.True(s.Alice.Store.RemoveContact(s.BobInAlice));
+        Assert.True(s.BobInAlice.GroupOnly);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            s.Alice.Messenger.SendNextMediaChunkAsync(transfer));
+        Assert.Equal(deposited, s.Relay.Deposited.Count);
+        Assert.Equal(1, transfer.SentChunks);
+    }
+
+    [Fact]
+    public async Task CrossedRemovalInSharedGroupClearsPendingNotice()
+    {
+        using var s = await MakeGroupAsync();
+        var aliceInBob = s.Bob.Store.Contacts.Single(c => c.UserId == s.Alice.Account.UserId);
+        Assert.True(s.Bob.Store.RemoveContact(aliceInBob));
+        Assert.True(s.Alice.Store.RemoveContact(s.BobInAlice));
+        Assert.Single(s.Bob.Store.PendingContactRemoves);
+        Assert.Single(s.Alice.Store.PendingContactRemoves);
+
+        Assert.Equal(1, await s.Alice.Messenger.SendPendingContactRemovesAsync());
+        var bobGot = await s.Bob.Messenger.ReceiveAsync();
+        Assert.Empty(bobGot.RemovedContacts);
+        Assert.True(aliceInBob.GroupOnly);
+        Assert.Empty(s.Bob.Store.PendingContactRemoves);
+        Assert.Empty(s.Alice.Store.PendingContactRemoves);
+    }
 }

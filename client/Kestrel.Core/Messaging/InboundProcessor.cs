@@ -20,6 +20,8 @@ internal sealed class InboundProcessor
     {
         public List<(Contact Contact, ChatMessage Message)> NewPackets { get; } = new();
         public List<Contact> AddedContacts { get; } = new();
+        public List<Contact> RemovedContacts { get; } = new();
+        public List<string> RemovedMediaIds { get; } = new();
         public List<(Group Group, ChatMessage Message)> NewGroupMessages { get; } = new();
         public List<GroupInvite> AddedGroupInvites { get; } = new();
         public List<GroupInvite> ChangedGroupInvites { get; } = new();
@@ -122,6 +124,8 @@ internal sealed class InboundProcessor
                 result.Messages.Add((contact, msg));
             }
             result.AddedContacts.AddRange(state.AddedContacts);
+            result.RemovedContacts.AddRange(state.RemovedContacts);
+            result.RemovedMediaIds.AddRange(state.RemovedMediaIds);
             result.AddedGroupInvites.AddRange(state.AddedGroupInvites);
             result.ChangedGroupInvites.AddRange(state.ChangedGroupInvites);
             result.RemovedInviteGroupIds.AddRange(state.RemovedInviteGroupIds);
@@ -195,7 +199,11 @@ internal sealed class InboundProcessor
         if (envelope.Type == Messenger.ContactRequestType)
         {
             // A contact request only carries the sender's invite. It does not
-            // change any chat session.
+            // change any chat session. A stale request must not bring back a
+            // contact while our removal notice to that contact is still waiting.
+            if (_store.PendingContactRemoves.Any(x =>
+                string.Equals(x.UserId, senderHex, StringComparison.OrdinalIgnoreCase)))
+                return;
             if (contact is null)
             {
                 var added = ContactFromRequest(envelope, senderHex);
@@ -327,6 +335,11 @@ internal sealed class InboundProcessor
 
     private void HandleEnvelope(Contact contact, ChatEnvelope envelope, ReceiveState state)
     {
+        if (envelope.Type == Messenger.ContactRemoveType)
+        {
+            HandleContactRemove(contact, state);
+            return;
+        }
         if (envelope.Type == "profile")
         {
             HandleProfile(contact, envelope);
@@ -375,6 +388,35 @@ internal sealed class InboundProcessor
             }));
         }
         // Unknown envelope types are ignored.
+    }
+
+    private void HandleContactRemove(Contact contact, ReceiveState state)
+    {
+        if (contact.GroupOnly)
+        {
+            // The contact is already hidden for a shared group. A pending notice
+            // in the other direction is no longer needed.
+            _store.PendingContactRemoves.RemoveAll(x =>
+                string.Equals(x.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+            return;
+        }
+        var mediaIds = contact.Messages
+            .Where(m => m.IsMedia && !string.IsNullOrWhiteSpace(m.MediaId))
+            .Select(m => m.MediaId)
+            .ToList();
+        if (!string.IsNullOrWhiteSpace(contact.AvatarId)) mediaIds.Add(contact.AvatarId);
+        if (!_store.RemoveContactFromPeer(contact)) return;
+        state.RemovedContacts.Add(contact);
+        foreach (var key in _pendingMedia
+            .Where(x => ReferenceEquals(x.Value.Contact, contact) && x.Value.Group is null)
+            .Select(x => x.Key)
+            .ToList())
+            _pendingMedia.Remove(key);
+        foreach (var mediaId in mediaIds.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            DeleteMediaIfUnused(mediaId);
+            state.RemovedMediaIds.Add(mediaId);
+        }
     }
 
     private Group? FindGroup(string? groupId)

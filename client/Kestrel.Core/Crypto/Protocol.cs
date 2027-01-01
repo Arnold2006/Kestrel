@@ -6,7 +6,8 @@ namespace Kestrel.Core.Crypto;
 /// <summary>Plain chat message envelope, sent inside the encrypted packet.</summary>
 public sealed class ChatEnvelope
 {
-    /// <summary>"text", "media_chunk", "contact_request", "profile", "profile_request", "group_invite", "group_text" or "group_media_chunk".</summary>
+    /// <summary>"text", "media_chunk", "contact_request", "contact_remove", "profile",
+    /// "profile_request", "group_invite", "group_text", "group_media_chunk" or "group_leave".</summary>
     public string Type { get; set; } = "text";
     public string Body { get; set; } = "";
     public long Timestamp { get; set; }

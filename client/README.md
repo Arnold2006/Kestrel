@@ -6,6 +6,12 @@ cannot read them.
 
 ## Release notes
 
+- **Not released yet:** You can now remove a contact from a direct chat
+  with **Remove contact**. The contact gets a sealed notice and no longer
+  sees you in their contact list. If you share a group, you stay in the
+  group. Account deletion now sends removal notices to contacts and leave
+  notices to groups before it deletes the local folder, and it names any
+  contacts it could not tell.
 - **0.9.22:** You can now delete an account from the app. Log in, open
   **Settings**, click **Delete account…** and write your passphrase. Kestrel
   stops Tor, waits for background network work, moves the user folder aside
@@ -193,15 +199,19 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   Click **Lock** or close the window to release the lock. Other Kestrel
   users can still run in other windows at the same time.
 - To delete an account, log in, open **Settings**, click **Delete account…**
-  and write your passphrase. Kestrel stops Tor, removes the user folder
-  `<base>\<username>` and returns to the login screen. The account, its
-  contacts, messages, pictures, files, settings and Tor data are removed
-  from this computer. You cannot undo this. The server is not changed:
-  messages and files that wait there are not deleted now and expire after
-  the server time limit (14 days by default). Other people keep their own
-  copies. A new user with the same name starts a new account with new keys.
-  If you forgot your passphrase, close Kestrel and delete the user folder
-  in File Explorer.
+  and write your passphrase. Kestrel first tells your contacts that you
+  removed them and tells group members that you left. Then it stops Tor,
+  removes the user folder `<base>\<username>` and returns to the login
+  screen. The account, its contacts, messages, pictures, files, settings
+  and Tor data are removed from this computer. You cannot undo this. If
+  Tor or the server is not ready, or a notice fails, Kestrel names the
+  contacts and groups it could not tell after it deletes the account.
+  They may still see you as offline or in a group until they remove you.
+  The server is not changed: messages and files that wait there are not
+  deleted now and expire after the server time limit (14 days by default).
+  Other people keep their own copies. A new user with the same name starts
+  a new account with new keys. If you forgot your passphrase, close Kestrel
+  and delete the user folder in File Explorer.
 - Each user folder is private to the Windows user who made it, plus
   Windows administrators. Other Windows users on the same computer cannot
   read or change it. New vaults use only the passphrase (Argon2id) and are
@@ -332,6 +342,16 @@ The app needs an internet connection.
   tries again later. The receiver adds the sender only when the invite has
   a valid signature and its user ID matches the key that sent the packet.
   The request does not add a chat message.
+- Remove contact: open a direct chat and click **Remove contact**. Kestrel
+  asks first, clears the direct chat, deletes unused sealed media files and
+  removes the contact from your list. It sends a sealed removal notice to
+  the contact. The other person's copy removes you from the contact list
+  in the same way and clears your direct chat and picture links. If you
+  share a group or a pending group invite, Kestrel keeps a hidden entry for
+  group traffic and you stay in the group. If the server is not ready,
+  Kestrel tries the notice again later. Adding the contact again cancels
+  an unsent notice. Older Kestrel clients ignore the notice and keep the
+  contact in their list.
 - Encryption: X3DH (X25519, signed prekey, one-time prekey) to start a
   session, then Double Ratchet. Each packet is XChaCha20-Poly1305 and
   the header is bound to it. Kestrel uses a one-time prekey once, then
@@ -344,8 +364,9 @@ The app needs an internet connection.
   or locks. The Tor data folder is `<base>\<username>\tor`, so two
   Kestrel users can run at the same time.
 - Message priority: Kestrel marks text messages, group text, contact
-  requests, profile pictures, profile requests, group invites and group
-  leave notices as high priority. The first packet of a new chat session is also high priority,
+  requests, contact removal notices, profile pictures, profile requests,
+  group invites and group leave notices as high priority. The first packet
+  of a new chat session is also high priority,
   because it carries the keys needed to open the next packets. File chunks use
   normal priority. The server sends high-priority packets before normal ones,
   so a short message does not wait behind a large file in the queue. Each
@@ -468,6 +489,12 @@ The app needs an internet connection.
   the sender automatically, and both can then write. Bad invites are
   dropped. A pending request goes out before text or media and is sent
   later when the mailbox is ready.
+- Contact removal: removing a contact clears the direct chat, deletes the
+  receiver's unused media, and removes the contact on both sides. A shared
+  group keeps a hidden peer entry and group messages still work. A removal
+  notice retries after a backoff when the other mailbox is missing.
+  Account deletion sends removal notices to contacts and leave notices to
+  groups, and reports contacts or groups that could not be told.
 - Groups: group creation checks the name, member count and duplicate
   contacts. A three-person group sends invites, text from the creator and a
   reply from another member to all members (including a member who is not a
@@ -553,7 +580,8 @@ The app needs an internet connection.
 - Account delete: deleting a user removes the whole user folder and lets a
   new user use the name again; an open user is refused and its vault stays
   unchanged; links inside the folder are removed without touching their
-  targets; the open vault checks a passphrase without changes.
+  targets; the open vault checks a passphrase without changes. Deletion
+  notices reach contacts and groups, and failed notices are reported.
 
 Run `dotnet test` to check them on your computer.
 

@@ -29,6 +29,8 @@ public sealed class ReceiveResult
 {
     public List<(Contact Contact, ChatMessage Message)> Messages { get; } = new();
     public List<Contact> AddedContacts { get; } = new();
+    public List<Contact> RemovedContacts { get; } = new();
+    public List<string> RemovedMediaIds { get; } = new();
     public List<GroupInvite> AddedGroupInvites { get; } = new();
     public List<GroupInvite> ChangedGroupInvites { get; } = new();
     public List<string> RemovedInviteGroupIds { get; } = new();
@@ -45,6 +47,17 @@ public sealed class ReceiveResult
 
 /// <summary>Result of one group text send: how many members got it.</summary>
 public sealed record GroupSendResult(ChatMessage Message, int Sent, int Total);
+
+/// <summary>Result of the notices sent to contacts and groups before account deletion.</summary>
+public sealed class AccountDeletionNoticeResult
+{
+    public int ContactsTotal { get; internal set; }
+    public int ContactsNotified { get; internal set; }
+    public List<string> FailedContactNames { get; } = new();
+    public int GroupMembersTotal { get; internal set; }
+    public int GroupMembersNotified { get; internal set; }
+    public List<string> FailedGroupNames { get; } = new();
+}
 
 /// <summary>Step of a multi-file media send.</summary>
 public enum MediaBatchStage
@@ -119,6 +132,7 @@ public sealed class OutgoingMedia
 public sealed class Messenger
 {
     internal const string ContactRequestType = "contact_request";
+    internal const string ContactRemoveType = "contact_remove";
     /// <summary>The server returns at most 8 packets in one fetch.</summary>
     public const int MaxPacketsPerFetch = 8;
     private readonly StoreData _store;
@@ -127,6 +141,7 @@ public sealed class Messenger
     private readonly MediaStore? _media;
     private readonly InboundProcessor _inbound;
     private readonly RetryTracker _contactRequestRetries = new();
+    private readonly RetryTracker _contactRemoveRetries = new();
     private readonly RetryTracker _profileRetries = new();
     private readonly HashSet<string> _missingProfileRequested = new(StringComparer.OrdinalIgnoreCase);
     private readonly RetryTracker _profileRequestRetries = new();
@@ -251,6 +266,8 @@ public sealed class Messenger
         if (transfer is null) throw new ArgumentNullException(nameof(transfer));
         if (transfer.Group is not null) throw new InvalidOperationException("Use the group send method for a group transfer.");
         var contact = transfer.Contact ?? throw new InvalidOperationException("This is not a direct transfer.");
+        if (!_store.Contacts.Contains(contact) || contact.GroupOnly)
+            throw new InvalidOperationException("The contact is not in your list.");
         if (transfer.SentChunks >= transfer.TotalChunks) return null;
         await EnsureContactRequestAsync(contact, ct).ConfigureAwait(false);
         var index = transfer.SentChunks;
@@ -798,6 +815,169 @@ public sealed class Messenger
             }
         }
         return sent;
+    }
+
+    /// <summary>
+    /// Send removal notices for contacts you removed to those contacts. Each
+    /// notice uses a new sealed session, so it also works after the contact
+    /// record is gone. Returns how many notices were sent.
+    /// </summary>
+    public async Task<int> SendPendingContactRemovesAsync(CancellationToken ct = default)
+    {
+        var sent = 0;
+        var now = _now();
+        foreach (var target in _store.PendingContactRemoves.ToList())
+        {
+            var key = "remove:" + target.UserId.ToLowerInvariant();
+            if (_contactRemoveRetries.IsWaiting(key, now)) continue;
+            try
+            {
+                var peer = NoticePeer(target);
+                var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+                {
+                    Type = ContactRemoveType,
+                    Timestamp = now.ToUnixTimeSeconds(),
+                });
+                await EncryptAndDepositAsync(peer, envelope, ct, highPriority: true).ConfigureAwait(false);
+                _store.PendingContactRemoves.RemoveAll(x =>
+                    string.Equals(x.UserId, target.UserId, StringComparison.OrdinalIgnoreCase));
+                _save();
+                sent++;
+                _contactRemoveRetries.Reset(key);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return sent;
+            }
+            catch (Exception)
+            {
+                // The network is not ready. Wait longer between tries up to five minutes.
+                _contactRemoveRetries.Fail(key, now);
+            }
+        }
+        return sent;
+    }
+
+    /// <summary>
+    /// Tell your contacts that you removed them and tell group members that you
+    /// left, before the account is deleted. A failed send does not stop the
+    /// others. The result names the contacts and groups that could not be told.
+    /// </summary>
+    public async Task<AccountDeletionNoticeResult> SendAccountDeletionNoticesAsync(CancellationToken ct = default)
+    {
+        var result = new AccountDeletionNoticeResult();
+        var now = _now();
+        var contacts = _store.Contacts.Where(c => !c.GroupOnly).ToList();
+        result.ContactsTotal = contacts.Count;
+        var groupNotices = new List<(string GroupName, string GroupId, Invite Member)>();
+        foreach (var group in _store.Groups.ToList())
+        {
+            foreach (var member in group.Members)
+            {
+                if (!IsSelf(member)) groupNotices.Add((group.Name, group.Id, member));
+            }
+        }
+        foreach (var invite in _store.GroupInvites.ToList())
+        {
+            foreach (var member in invite.Members)
+            {
+                if (!IsSelf(member)) groupNotices.Add((invite.GroupName, invite.GroupId, member));
+            }
+        }
+        result.GroupMembersTotal = groupNotices.Count;
+
+        var failedGroups = new List<string>();
+        var failedGroupNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddFailedGroup(string name, string id)
+        {
+            var label = GroupLabel(name, id);
+            if (failedGroupNames.Add(label)) failedGroups.Add(label);
+        }
+        for (var i = 0; i < groupNotices.Count; i++)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                for (var j = i; j < groupNotices.Count; j++)
+                    AddFailedGroup(groupNotices[j].GroupName, groupNotices[j].GroupId);
+                break;
+            }
+            var item = groupNotices[i];
+            try
+            {
+                var contact = GetOrCreateGroupPeer(item.Member);
+                var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+                {
+                    Type = "group_leave",
+                    GroupId = item.GroupId,
+                    Timestamp = now.ToUnixTimeSeconds(),
+                });
+                await EncryptAndDepositAsync(contact, envelope, ct, highPriority: true).ConfigureAwait(false);
+                _save();
+                result.GroupMembersNotified++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                for (var j = i; j < groupNotices.Count; j++)
+                    AddFailedGroup(groupNotices[j].GroupName, groupNotices[j].GroupId);
+                break;
+            }
+            catch
+            {
+                AddFailedGroup(item.GroupName, item.GroupId);
+            }
+        }
+        result.FailedGroupNames.AddRange(failedGroups);
+
+        for (var i = 0; i < contacts.Count; i++)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                for (var j = i; j < contacts.Count; j++)
+                    result.FailedContactNames.Add(contacts[j].Name);
+                break;
+            }
+            var contact = contacts[i];
+            try
+            {
+                var peer = NoticePeer(contact.ToInvite());
+                var envelope = Protocol.EncodeEnvelope(new ChatEnvelope
+                {
+                    Type = ContactRemoveType,
+                    Timestamp = now.ToUnixTimeSeconds(),
+                });
+                await EncryptAndDepositAsync(peer, envelope, ct, highPriority: true).ConfigureAwait(false);
+                _save();
+                result.ContactsNotified++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                for (var j = i; j < contacts.Count; j++)
+                    result.FailedContactNames.Add(contacts[j].Name);
+                break;
+            }
+            catch
+            {
+                result.FailedContactNames.Add(contact.Name);
+            }
+        }
+        return result;
+    }
+
+    private static string GroupLabel(string? name, string id)
+    {
+        var clean = Group.CleanName(name);
+        if (clean.Length > 0) return clean;
+        var shortId = (id ?? "").Trim();
+        return shortId.Length == 0 ? "Group" : "Group " + shortId[..Math.Min(8, shortId.Length)];
+    }
+
+    private static Contact NoticePeer(Invite target)
+    {
+        var peer = Contact.FromInvite(target);
+        peer.GroupOnly = true;
+        peer.ProfilePending = false;
+        peer.ContactRequestPending = false;
+        return peer;
     }
 
     /// <summary>

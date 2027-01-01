@@ -262,6 +262,22 @@
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
+                    <Border x:Name="ContactHeader" Grid.Row="0" Visibility="Collapsed"
+                            Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}"
+                            BorderThickness="0,0,0,1" Padding="18,10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="ContactHeaderName" FontSize="16" FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center"/>
+                            <Button x:Name="RemoveContactButton" Grid.Column="1" Content="Remove contact"
+                                    VerticalAlignment="Center" Margin="12,0,0,0" Click="RemoveContactButton_Click"
+                                    Style="{StaticResource DangerButton}"/>
+                        </Grid>
+                    </Border>
                     <Border x:Name="GroupHeader" Grid.Row="0" Visibility="Collapsed"
                             Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource BorderBrushLight}"
                             BorderThickness="0,0,0,1" Padding="18,10">

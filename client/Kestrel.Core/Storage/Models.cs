@@ -370,6 +370,52 @@ public sealed class StoreData
     public List<string> BlockedGroupIds { get; set; } = new();
     /// <summary>Leave notices that still must go to the other members.</summary>
     public List<GroupLeaveNotice> PendingGroupLeaves { get; set; } = new();
+    /// <summary>Contact removal notices that still must go to removed contacts.</summary>
+    public List<Invite> PendingContactRemoves { get; set; } = new();
+
+    /// <summary>
+    /// Remove a visible contact because you chose to remove it. The direct
+    /// chat and picture links are cleared. A hidden entry stays while you
+    /// still share a group or a pending group invite. Queues a removal notice.
+    /// Returns false when the contact is hidden or not in your list.
+    /// </summary>
+    public bool RemoveContact(Contact? contact) => RemoveContactCore(contact, queueNotice: true);
+
+    /// <summary>
+    /// Remove a visible contact when the contact removed you. Does not queue a
+    /// notice. Returns false when the contact is hidden or not in your list.
+    /// </summary>
+    public bool RemoveContactFromPeer(Contact? contact) => RemoveContactCore(contact, queueNotice: false);
+
+    private bool RemoveContactCore(Contact? contact, bool queueNotice)
+    {
+        if (contact is null || contact.GroupOnly || !Contacts.Contains(contact)) return false;
+        var userId = contact.UserId.ToLowerInvariant();
+        var invite = contact.ToInvite();
+        invite.Name = Group.CleanText(contact.Name, 40);
+        if (invite.Name.Length == 0) invite.Name = "Contact";
+        var stillInGroup = Groups.Any(g => g.HasMember(userId)) ||
+            GroupInvites.Any(i => i.Members.Any(m =>
+                string.Equals(m.UserId, userId, StringComparison.OrdinalIgnoreCase)));
+        contact.Messages.Clear();
+        contact.AvatarId = "";
+        contact.AvatarVersion = "";
+        contact.AvatarRevision = 0;
+        contact.ProfilePending = false;
+        contact.ContactRequestPending = false;
+        PendingContactRemoves.RemoveAll(x =>
+            string.Equals(x.UserId, userId, StringComparison.OrdinalIgnoreCase));
+        if (stillInGroup)
+        {
+            contact.GroupOnly = true;
+        }
+        else
+        {
+            Contacts.Remove(contact);
+        }
+        if (queueNotice) PendingContactRemoves.Add(invite);
+        return true;
+    }
 
     /// <summary>True when a message or a profile picture still uses this media file.</summary>
     public bool IsMediaUsed(string? mediaId)

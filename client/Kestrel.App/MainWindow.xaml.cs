@@ -196,6 +196,7 @@ public partial class MainWindow : Window
     private bool _serverReady;
     private volatile bool _mailboxReady;
     private bool _closing;
+    private bool _deletingAccount;
     private static readonly Brush TorOnBrush = new SolidColorBrush(Color.FromRgb(0x4A, 0xDE, 0x80));
     private static readonly Brush TorWaitBrush = new SolidColorBrush(Color.FromRgb(0x8E, 0x99, 0xAD));
     private static readonly Brush TorOffBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0x6B, 0x6B));
@@ -715,6 +716,7 @@ public partial class MainWindow : Window
             await messenger.SendMissingProfileRequestsAsync();
             var sentGroupInvites = await messenger.SendPendingGroupInvitesAsync();
             var sentGroupLeaves = await messenger.SendPendingGroupLeavesAsync();
+            var sentContactRemoves = await messenger.SendPendingContactRemovesAsync();
             await Dispatcher.InvokeAsync(() =>
             {
                 if (_store is null || !ReferenceEquals(_messenger, messenger)) return;
@@ -745,6 +747,11 @@ public partial class MainWindow : Window
                     addedNames.Add(contact.Name);
                     firstAdded ??= item;
                 }
+                var removedContactNames = got.RemovedContacts.Count == 0
+                    ? new List<string>()
+                    : RemoveContactsFromUi(got.RemovedContacts);
+                foreach (var mediaId in got.RemovedMediaIds) _previewCache.Remove(mediaId);
+                if (got.RemovedMediaIds.Count > 0) _avatarCache.Clear();
                 var addedInviteNames = new List<string>();
                 foreach (var invite in got.AddedGroupInvites)
                 {
@@ -795,10 +802,13 @@ public partial class MainWindow : Window
                 else if (removedInvites > 0) eventNotice = removedInvites == 1 ? "A group invite was canceled." : "Group invites were canceled.";
                 else if (addedNames.Count == 1) eventNotice = $"New contact added: {addedNames[0]}.";
                 else if (addedNames.Count > 1) eventNotice = "New contacts added.";
+                else if (removedContactNames.Count == 1) eventNotice = $"{removedContactNames[0]} removed you from their contacts.";
+                else if (removedContactNames.Count > 1) eventNotice = "Some contacts removed you from their contacts.";
                 else if (sentRequests > 0) eventNotice = sentRequests == 1 ? "Your invite was sent to a new contact." : "Your invite was sent to new contacts.";
                 else if (sentProfiles > 0) eventNotice = "Your profile was sent to your contacts.";
                 else if (sentGroupInvites > 0) eventNotice = sentGroupInvites == 1 ? "A group invite was sent." : "Group invites were sent.";
                 else if (sentGroupLeaves > 0) eventNotice = sentGroupLeaves == 1 ? "Group leave notice sent." : "Group leave notices sent.";
+                else if (sentContactRemoves > 0) eventNotice = sentContactRemoves == 1 ? "Contact removal notice sent." : "Contact removal notices sent.";
 
                 if (_loginDownloadActive)
                 {
@@ -1022,16 +1032,21 @@ public partial class MainWindow : Window
             GroupHeader.Visibility = Visibility.Collapsed;
             GroupHeaderName.Text = "";
             GroupHeaderMembers.Text = "";
-            return;
         }
-        GroupHeader.Visibility = Visibility.Visible;
-        GroupHeaderName.Text = group.Name;
-        var selfId = _store?.Account?.UserId ?? "";
-        var names = group.Members.Select(m =>
-            string.Equals(m.UserId, selfId, StringComparison.OrdinalIgnoreCase)
-                ? Group.DisplayName(m) + " (you)"
-                : Group.DisplayName(m));
-        GroupHeaderMembers.Text = $"Members ({group.Members.Count}): " + string.Join(", ", names);
+        else
+        {
+            GroupHeader.Visibility = Visibility.Visible;
+            GroupHeaderName.Text = group.Name;
+            var selfId = _store?.Account?.UserId ?? "";
+            var names = group.Members.Select(m =>
+                string.Equals(m.UserId, selfId, StringComparison.OrdinalIgnoreCase)
+                    ? Group.DisplayName(m) + " (you)"
+                    : Group.DisplayName(m));
+            GroupHeaderMembers.Text = $"Members ({group.Members.Count}): " + string.Join(", ", names);
+        }
+        var contact = group is null ? _selected : null;
+        ContactHeader.Visibility = contact is null ? Visibility.Collapsed : Visibility.Visible;
+        ContactHeaderName.Text = contact?.Name ?? "";
     }
 
     private void SelectGroup(GroupItem item)
@@ -1114,6 +1129,7 @@ public partial class MainWindow : Window
         var canSend = can && _torState == TorState.Connected && _serverReady && _messenger is not null;
         SendButton.IsEnabled = canSend;
         MediaButton.IsEnabled = canSend && !_mediaBatchActive;
+        RemoveContactButton.IsEnabled = _selected is not null && !_mediaBatchActive && _mediaStore is not null;
     }
 
     private void UpdateEmptyHint()
@@ -1658,6 +1674,9 @@ public partial class MainWindow : Window
         try
         {
             if (_store is null) return;
+            // Adding a contact cancels a removal notice that was not sent yet.
+            _store.PendingContactRemoves.RemoveAll(x =>
+                string.Equals(x.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
             // A contact request may have added this contact while the dialog was open.
             var existing = _store.Contacts.FirstOrDefault(c => c.UserId == contact.UserId);
             if (existing is not null && !existing.GroupOnly)
@@ -1838,6 +1857,126 @@ public partial class MainWindow : Window
         if (left) StatusText.Text = $"You left {group.Name}.";
     }
 
+    private List<string> RemoveContactsFromUi(IReadOnlyList<Contact> contacts)
+    {
+        var names = new List<string>();
+        var removedSelection = false;
+        var removed = false;
+        _syncingSelection = true;
+        try
+        {
+            foreach (var contact in contacts)
+            {
+                var item = _contacts.FirstOrDefault(i => i.Contact == contact ||
+                    string.Equals(i.Contact.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+                if (item is null) continue;
+                if (_selected is not null &&
+                    string.Equals(_selected.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase))
+                    removedSelection = true;
+                _contacts.Remove(item);
+                names.Add(contact.Name);
+                removed = true;
+            }
+            if (removedSelection)
+            {
+                _selected = null;
+                _selectedGroup = null;
+                ContactsList.SelectedItem = null;
+                GroupsList.SelectedItem = null;
+                if (_contacts.Count > 0)
+                {
+                    ContactsList.SelectedIndex = 0;
+                    _selected = _contacts[0].Contact;
+                }
+                else if (_groups.Count > 0)
+                {
+                    GroupsList.SelectedIndex = 0;
+                    _selectedGroup = _groups[0].Group;
+                }
+            }
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+        if (removed)
+        {
+            UpdateGroupsHeader();
+            if (removedSelection)
+            {
+                RefreshMessages();
+                UpdateComposerState();
+                UpdateEmptyHint();
+            }
+        }
+        return names;
+    }
+
+    private async void RemoveContactButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_store is null || _vault is null || _mediaStore is null || _selected is null || _mediaBatchActive) return;
+        var contact = _selected;
+        var answer = MessageBox.Show(
+            $"Remove {contact.Name} from your contacts?\nThe chat and its messages are removed from your user folder. {contact.Name} is told that you removed them. If you share a group, you stay in the group.",
+            "Kestrel", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes) return;
+        var removed = false;
+        var told = false;
+        var pending = false;
+        await _netLock.WaitAsync();
+        try
+        {
+            if (_store is null || _mediaStore is null) return;
+            if (_mediaBatchActive || contact.GroupOnly || !_store.Contacts.Contains(contact)) return;
+            var mediaIds = contact.Messages
+                .Where(m => m.IsMedia && !string.IsNullOrWhiteSpace(m.MediaId))
+                .Select(m => m.MediaId)
+                .ToList();
+            if (!string.IsNullOrWhiteSpace(contact.AvatarId)) mediaIds.Add(contact.AvatarId);
+            if (!_store.RemoveContact(contact)) return;
+            SaveStore();
+            removed = true;
+            foreach (var mediaId in mediaIds.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!_store.IsMediaUsed(mediaId))
+                {
+                    try { _mediaStore.Delete(mediaId); } catch { /* best effort */ }
+                }
+                _previewCache.Remove(mediaId);
+            }
+            _avatarCache.Clear();
+            RemoveContactsFromUi(new[] { contact });
+            var messenger = _messenger;
+            if (messenger is not null)
+            {
+                try
+                {
+                    await messenger.SendPendingContactRemovesAsync();
+                    pending = _store.PendingContactRemoves.Any(x =>
+                        string.Equals(x.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+                    told = !pending;
+                }
+                catch
+                {
+                    pending = _store.PendingContactRemoves.Any(x =>
+                        string.Equals(x.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            else
+            {
+                pending = true;
+            }
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+        if (!removed) return;
+        if (told) StatusText.Text = $"Contact removed. {contact.Name} was told.";
+        else if (pending) StatusText.Text = $"Contact removed. Kestrel will tell {contact.Name} when it connects.";
+        else StatusText.Text = "Contact removed.";
+    }
+
     private async void NewGroupButton_Click(object sender, RoutedEventArgs e)
     {
         if (_store is null || _vault is null) return;
@@ -2011,54 +2150,123 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string DeletionNoticeWarning(List<string> failedContacts, bool groupsFailed)
+    {
+        var lines = new List<string>();
+        if (failedContacts.Count > 0)
+        {
+            var names = string.Join(", ", failedContacts.Distinct(StringComparer.CurrentCultureIgnoreCase));
+            lines.Add("Kestrel could not tell these contacts that you removed them: " + names +
+                ". They may still see you as offline until they remove you.");
+        }
+        if (groupsFailed)
+            lines.Add("Kestrel could not tell all group members that you left. They may still see you in a group.");
+        return string.Join("\n", lines);
+    }
+
     private async Task DeleteAccountAsync()
     {
+        if (_deletingAccount) return;
         if (_store?.Account is null || _vault is null) return;
         var name = _store.Account.Name;
         var win = new DeleteAccountWindow(name, CheckPassphraseAsync) { Owner = this };
         if (win.ShowDialog() != true) return;
-        CloseSessionToLogin();
-        LoginPanel.IsEnabled = false;
-        AccountDeleteResult? result = null;
-        string? error = null;
+        _deletingAccount = true;
         try
         {
-            // Wait for in-flight receive and send work before the folder goes away.
+            var failedContacts = new List<string>();
+            var groupsFailed = false;
+            AccountDeletionNoticeResult? notices = null;
+            StatusText.Text = "Telling contacts that you removed them…";
             await _netLock.WaitAsync();
             try
             {
-                result = await Task.Run(() => AccountStore.DeleteAccount(_rootDataDir, name));
+                if (_store is null) return;
+                var messenger = _messenger;
+                if (messenger is null)
+                {
+                    failedContacts.AddRange(_store.Contacts.Where(c => !c.GroupOnly).Select(c => c.Name));
+                    groupsFailed = _store.Groups.Count > 0 || _store.GroupInvites.Count > 0;
+                }
+                else
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                    try
+                    {
+                        notices = await messenger.SendAccountDeletionNoticesAsync(cts.Token);
+                        failedContacts.AddRange(notices.FailedContactNames);
+                        groupsFailed = notices.FailedGroupNames.Count > 0;
+                    }
+                    catch
+                    {
+                        failedContacts.AddRange(_store.Contacts.Where(c => !c.GroupOnly).Select(c => c.Name));
+                        groupsFailed = _store.Groups.Count > 0 || _store.GroupInvites.Count > 0;
+                    }
+                }
             }
             finally
             {
                 _netLock.Release();
             }
-        }
-        catch (Exception ex)
-        {
-            error = ex.Message;
+            var noticeWarning = DeletionNoticeWarning(failedContacts, groupsFailed);
+            CloseSessionToLogin();
+            LoginPanel.IsEnabled = false;
+            AccountDeleteResult? result = null;
+            string? error = null;
+            try
+            {
+                // Wait for in-flight receive and send work before the folder goes away.
+                await _netLock.WaitAsync();
+                try
+                {
+                    result = await Task.Run(() => AccountStore.DeleteAccount(_rootDataDir, name));
+                }
+                finally
+                {
+                    _netLock.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            finally
+            {
+                LoginPanel.IsEnabled = true;
+                LoginNameBox.Focus();
+            }
+            if (error is not null)
+            {
+                var errorText = "The account was not deleted: " + error;
+                if (notices is not null &&
+                    (notices.ContactsNotified > 0 || notices.GroupMembersNotified > 0))
+                    errorText += "\n\nSome contacts or groups may already have been told that you removed or left them.";
+                MessageBox.Show(errorText, "Delete account",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (result is { CleanupComplete: false })
+            {
+                var warning =
+                    $"The account \"{name}\" was deleted from Kestrel, but Kestrel could not remove all its files.\n\n" +
+                    $"Close other programs and delete this folder:\n{result.LeftoverFolder}\n\n{result.CleanupError}";
+                if (noticeWarning.Length > 0) warning += "\n\n" + noticeWarning;
+                MessageBox.Show(warning, "Delete account", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            var done = $"The account \"{name}\" was deleted from this computer.";
+            if (noticeWarning.Length > 0)
+            {
+                MessageBox.Show(done + "\n\n" + noticeWarning, "Delete account",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            MessageBox.Show(done, "Delete account", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         finally
         {
-            LoginPanel.IsEnabled = true;
-            LoginNameBox.Focus();
+            _deletingAccount = false;
         }
-        if (error is not null)
-        {
-            MessageBox.Show("The account was not deleted: " + error, "Delete account",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-        if (result is { CleanupComplete: false })
-        {
-            MessageBox.Show(
-                $"The account \"{name}\" was deleted from Kestrel, but Kestrel could not remove all its files.\n\n" +
-                $"Close other programs and delete this folder:\n{result.LeftoverFolder}\n\n{result.CleanupError}",
-                "Delete account", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-        MessageBox.Show($"The account \"{name}\" was deleted from this computer.", "Delete account",
-            MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private void AboutButton_Click(object sender, RoutedEventArgs e)
