@@ -43,11 +43,161 @@ go test ./...
 
 The binary is `kestrel-server-amd64`.
 
+## Prepare a new Debian 13 server
+
+These steps start with an empty server. The server needs a working internet
+connection and an SSH login before you install Kestrel Server.
+
+### Install Debian 13
+
+1. Download the Debian 13 netinst ISO from debian.org and check its SHA-256
+   checksum. Use the `amd64` ISO for most servers. Write the ISO to a USB
+   stick and boot the server from it. On a VPS, use the Debian 13 image from
+   your provider.
+2. In the installer, set a hostname such as `kestrel`. Leave the root password
+   empty and create a normal user for yourself. Debian then gives this first
+   user sudo access. Write down the user name; the examples use `admin`. If
+   you set a root password instead, the installer does not add the first user
+   to the `sudo` group. Use `root` for now, or add the user to `sudo`.
+3. On the software selection page, select only `SSH server` and `standard
+   system utilities`. Do not select a desktop.
+4. Finish the installation and reboot. Log in from your computer:
+
+   ```
+   ssh admin@SERVER_IP
+   ```
+
+5. Install all updates:
+
+   ```
+   sudo apt update
+   sudo apt full-upgrade -y
+   ```
+
+   Use an SSH key for this account if possible. For example, add your public
+   key with `ssh-copy-id admin@SERVER_IP`. The Kestrel installer does not
+   change the login method or your SSH keys.
+
+### Set a static IP address
+
+A static IP address never changes. Pick an address on your local network that
+no other device uses and that is not in the DHCP range of your router. Ask
+your router or network administrator for the address, prefix, gateway and DNS
+servers. On a VPS, your provider gives you these values.
+
+These steps use Debian's default network setup (`ifupdown`), as installed by
+the Debian 13 netinst installer. If your VPS uses a provider panel, cloud-init
+network setup, NetworkManager or systemd-networkd, use that tool or the
+provider's settings instead. Do not let two tools manage the same interface.
+
+Keep the host console (IPMI, VNC or monitor and keyboard) open while you
+change the network. A wrong setting can cut off your SSH connection.
+
+1. Find the interface name, current address and gateway, and the file that
+   defines the interface:
+
+   ```
+   ip -br link
+   ip -br -4 addr
+   ip route
+   cat /etc/network/interfaces
+   sudo grep -rn 'inet dhcp' /etc/network/interfaces \
+       /etc/network/interfaces.d/ 2>/dev/null
+   ```
+
+   The interface name is the first column, for example `enp1s0` or `eth0`.
+   This guide uses `enp1s0` in the examples. Replace it with your interface.
+   Use the file path shown by `grep` as the network file in steps 2 to 4. The
+   examples use `/etc/network/interfaces`. If your file is in
+   `/etc/network/interfaces.d/`, replace `/etc/network/interfaces` in those
+   commands with its full path. Edit only that one file.
+2. Back up the network file:
+
+   ```
+   sudo cp -a /etc/network/interfaces /etc/network/interfaces.bak
+   ```
+
+3. Edit the network file from step 1 with `sudo nano /etc/network/interfaces`.
+   Use your file path here if it is different. Replace the DHCP block for the
+   interface with a static block. Keep the loopback lines in
+   `/etc/network/interfaces`. If your interface is in a file in
+   `/etc/network/interfaces.d/`, leave the `lo` lines out of that file. For
+   `/etc/network/interfaces`, the result looks like this:
+
+   ```
+   auto lo
+   iface lo inet loopback
+
+   auto enp1s0
+   iface enp1s0 inet static
+       address 192.168.1.50/24
+       gateway 192.168.1.1
+       dns-nameservers 192.168.1.1 1.1.1.1
+   ```
+
+   Change `192.168.1.50` to your chosen address. The `/24` is the subnet
+   prefix: `/24` is the same as netmask `255.255.255.0`. Change
+   `192.168.1.1` to your gateway. Put your DNS servers after
+   `dns-nameservers`. Delete the old `iface ... inet dhcp` lines for this
+   interface so only one block defines it.
+4. Save the file and reboot:
+
+   ```
+   sudo reboot
+   ```
+
+   A reboot tests that the setting survives a boot. If you use SSH, connect
+   again to the new address after the reboot. If you cannot connect, use the
+   host console to restore the backup:
+
+   ```
+   sudo cp -a /etc/network/interfaces.bak /etc/network/interfaces
+   sudo reboot
+   ```
+
+5. Check the address, gateway and internet access:
+
+   ```
+   ip -br -4 addr
+   ip route
+   ping -c 3 deb.debian.org
+   ```
+
+   `ip -br -4 addr` should show `192.168.1.50/24` on `enp1s0` (with your
+   values). `ip route` should show `default via 192.168.1.1`. `ping` should
+   get replies. If name lookup fails, check `/etc/resolv.conf` and make sure
+   it lists your DNS servers with `nameserver` lines, for example:
+
+   ```
+   nameserver 192.168.1.1
+   nameserver 1.1.1.1
+   ```
+
+   If `/etc/resolv.conf` is a systemd-resolved link (check with
+   `readlink -f /etc/resolv.conf`), add `DNS=192.168.1.1 1.1.1.1` under
+   `[Resolve]` in `/etc/systemd/resolved.conf`, then run
+   `sudo systemctl restart systemd-resolved`.
+6. Open a new SSH login to `admin@192.168.1.50` and check that `sudo` works.
+   Keep the old session open until the new login works.
+
+Kestrel Server works with IPv4 alone. The installer turns off IPv6 router
+advertisements. If your network needs IPv6, add a static `inet6` block to the
+same interface with the address, prefix and gateway from your provider.
+
 ## Install on Debian 13
 
-1. Copy `install.sh` and the binary to the server as `/tmp/install.sh` and
-   `/tmp/kestrel-server`.
-2. Run the script as root:
+1. On your computer, go to the `server` folder of the project. The project
+   includes `kestrel-server-amd64`. To rebuild it (Go 1.23 or newer), run
+   `./build.sh amd64`; for an `arm64` server, run `./build.sh arm64`. Copy
+   `install.sh` and the binary to the server from this folder:
+
+   ```
+   scp install.sh admin@SERVER_IP:/tmp/install.sh
+   scp kestrel-server-amd64 admin@SERVER_IP:/tmp/kestrel-server
+   ```
+
+   For an `arm64` server, copy `kestrel-server-arm64` in the second command.
+2. Log in to the server and run the script as root:
 
    ```
    sudo KESTREL_BIN=/tmp/kestrel-server bash /tmp/install.sh
