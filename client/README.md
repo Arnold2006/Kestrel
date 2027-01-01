@@ -9,8 +9,9 @@ cannot read them.
 - **Unreleased:** Kestrel now runs on .NET 10 LTS. The MSI includes the
   .NET 10 runtime, so users do not need to install .NET. The build now
   uses only nuget.org, locks exact package versions and hashes, and
-  checks for outdated and vulnerable packages. The server did not
-  change.
+  checks for outdated and vulnerable packages. It also verifies the
+  bundled `tor.exe`, `geoip` and `geoip6` files against the official
+  Tor expert bundle 16.0.4 checksums. The server did not change.
 - **0.9.18:** Login now opens your local user folder first and starts Tor
   and the server check in the background. You can read your saved messages
   and media while the server is offline. The **Send** button and the **+**
@@ -72,7 +73,22 @@ wix extension add -g WixToolset.UI.wixext/5.0.2
 ```
 
 The Tor files are not in git: put `tor.exe`, `geoip` and `geoip6` from
-the Tor expert bundle 16.0.4 in `Kestrel.App/Tor/` before you build.
+the Tor expert bundle 16.0.4 in `Kestrel.App/Tor/` before you build. The
+file `tor-checksums.sha256` holds their SHA-256 checksums and the official
+bundle hash. The hashes match the official Windows x86_64 bundle and Tor
+Project's signed `sha256sums-signed-build.txt`. `build.ps1` checks the
+source files and the published files. To run the check alone, use:
+
+```
+powershell -ExecutionPolicy Bypass -File verify-tor.ps1
+```
+
+To download the official bundle and check its Tor Project signature and
+hashes again (needs GnuPG and internet access), use:
+
+```
+powershell -ExecutionPolicy Bypass -File verify-tor-release.ps1
+```
 
 One script runs the tests, publishes the app and builds the installer
 MSI:
@@ -85,7 +101,8 @@ The installer is `dist\Kestrel-0.9.18-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
-touches the data folder or `kestrel.vault`.
+touches the data folder or `kestrel.vault`. It also checks that the MSI
+includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 

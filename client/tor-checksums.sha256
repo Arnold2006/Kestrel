@@ -1,0 +1,12 @@
+# Tor expert bundle metadata.
+# Bundle-Version: 16.0.4
+# Tor-Version: 0.4.9.18
+# Bundle-File: tor-expert-bundle-windows-x86_64-16.0.4.tar.gz
+# Bundle-URL: https://dist.torproject.org/torbrowser/16.0.4/tor-expert-bundle-windows-x86_64-16.0.4.tar.gz
+# Bundle-SHA256: a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9
+# Signed-Sums-URL: https://dist.torproject.org/torbrowser/16.0.4/sha256sums-signed-build.txt
+# Signing-Key: EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+# Files below are tor/tor.exe, data/geoip and data/geoip6 from that archive.
+67a4e82af0ff88e04d0cda06d185ce9f140001f182d485295f6e0442925abf43 *tor.exe
+7a86edc26ee017a58775a5370b0d27274203288c860134aae23b7fc6ca35801b *geoip
+f0ebeade3ff4859d5508654417be7dfd6e93c6570f9aa491399a95c46199e263 *geoip6

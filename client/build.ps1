@@ -6,6 +6,8 @@ if (-not (Test-Path $wix)) { throw "WiX tool not found. Run: dotnet tool install
 
 Push-Location $root
 try {
+    & (Join-Path $root "verify-tor.ps1")
+
     dotnet test "Kestrel.Core.Tests\Kestrel.Core.Tests.csproj"
     if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
 
@@ -15,6 +17,7 @@ try {
     # Do not pass -r here; it would apply to Kestrel.Core and break its lock file.
     dotnet publish "Kestrel.App\Kestrel.App.csproj" -c Release -o "$publish"
     if ($LASTEXITCODE -ne 0) { throw "Publish failed." }
+    & (Join-Path $root "verify-tor.ps1") -TorDir (Join-Path $publish "Tor")
 
     $payload = Join-Path $root "installer\payload"
     if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }

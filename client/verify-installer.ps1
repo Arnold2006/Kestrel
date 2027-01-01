@@ -47,13 +47,16 @@ foreach ($tableName in @("CopyFile", "MoveFile", "DuplicateFile")) {
 
 # Directory tree, so File and RemoveFolder rows can be traced to DATADIR.
 $parentOf = @{}
+$dirLongName = @{}
 if ($tables -contains "Directory") {
-    $view = $db.OpenView("SELECT Directory, Directory_Parent FROM Directory")
+    $view = $db.OpenView("SELECT Directory, Directory_Parent, DefaultDir FROM Directory")
     $view.Execute()
     while ($true) {
         $record = $view.Fetch()
         if ($null -eq $record) { break }
-        $parentOf[[string]$record.StringData(1)] = [string]$record.StringData(2)
+        $dir = [string]$record.StringData(1)
+        $parentOf[$dir] = [string]$record.StringData(2)
+        $dirLongName[$dir] = [string](($record.StringData(3) -split '\|')[-1])
     }
 }
 
@@ -94,6 +97,7 @@ if ($tables -contains "Component") {
 }
 
 $fileCount = 0
+$torFileDirs = @{}
 $view = $db.OpenView("SELECT * FROM File")
 $view.Execute()
 while ($true) {
@@ -111,8 +115,26 @@ while ($true) {
     if ((Test-InDataFolder $dir) -or $dir -eq "DATADIR") {
         Fail ("the MSI installs a file into the data folder (" + $fileName + " in " + $dir + ").")
     }
+    $longName = ($fileName -split '\|')[-1].ToLowerInvariant()
+    if ($longName -eq "tor.exe" -or $longName -eq "geoip" -or $longName -eq "geoip6") {
+        $torFileDirs[$longName] = $dir
+    }
 }
 if ($fileCount -eq 0) { Fail "the MSI has no app files." }
+
+foreach ($torName in @("tor.exe", "geoip", "geoip6")) {
+    if (-not $torFileDirs.ContainsKey($torName)) {
+        Fail ("the MSI does not install the bundled Tor file " + $torName + ".")
+    }
+    $torDir = [string]$torFileDirs[$torName]
+    $torDirName = ""
+    if ($dirLongName.ContainsKey($torDir)) { $torDirName = [string]$dirLongName[$torDir] }
+    $parent = ""
+    if ($parentOf.ContainsKey($torDir)) { $parent = [string]$parentOf[$torDir] }
+    if ($torDirName -ne "Tor" -or $parent -ne "INSTALLFOLDER") {
+        Fail ("the bundled Tor file " + $torName + " is not installed in the Tor folder under INSTALLFOLDER.")
+    }
+}
 
 $found = $false
 $view = $db.OpenView("SELECT Component, Directory_, Attributes FROM Component WHERE Component='DataFolder'")
