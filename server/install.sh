@@ -287,6 +287,14 @@ if ! sshd -t; then
 fi
 systemctl restart ssh || die "Could not restart SSH. Check 'sshd -t' before disconnecting."
 
+# Debian 13's systemd-ssh-generator tries AF_VSOCK in VMs and logs an error on
+# every run when VSOCK has no local CID. Kestrel uses SSH on TCP port 22, so
+# mask this generator. ssh.service on port 22 is not changed.
+install -d -m 0755 /etc/systemd/system-generators
+ln -sfn /dev/null /etc/systemd/system-generators/systemd-ssh-generator
+systemctl stop sshd-unix-local.socket sshd-vsock.socket >/dev/null 2>&1 || true
+systemctl daemon-reload
+
 # ----------------------------- firewall -------------------------------------
 log "Installing default-deny nftables firewall"
 if [ -n "$ADMIN_SOURCE" ]; then

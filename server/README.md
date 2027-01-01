@@ -63,6 +63,12 @@ Automatic security updates are on, but automatic reboot is off. On a server
 with an encrypted disk, a reboot waits at boot until someone types the disk
 password.
 
+The installer also masks `systemd-ssh-generator`. On Debian 13 this generator
+tries to use `AF_VSOCK` in some VMs and logs
+`Failed to query local AF_VSOCK CID` errors on the console when that fails.
+The local AF_UNIX SSH socket (`/run/ssh-unix-local/socket`) is removed; SSH on
+TCP port 22 is not changed.
+
 After the reboot, check the services and read the onion address:
 
 ```
