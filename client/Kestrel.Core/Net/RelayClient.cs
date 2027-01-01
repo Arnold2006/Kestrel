@@ -146,6 +146,19 @@ public sealed class RelayClient : IDisposable
         await Check(resp, ct).ConfigureAwait(false);
     }
 
+    /// <summary>Create the mailbox on the relay if it does not exist yet. Throws on a network or server error.</summary>
+    public async Task EnsureMailboxAsync(string mailboxId, string readKeyHex, CancellationToken ct = default)
+    {
+        try
+        {
+            await CreateMailboxAsync(mailboxId, readKeyHex, ct).ConfigureAwait(false);
+        }
+        catch (RelayException e) when (e.StatusCode == 409)
+        {
+            // The mailbox already exists. That is fine.
+        }
+    }
+
     public Task DepositAsync(string mailboxId, byte[] packet, CancellationToken ct = default) =>
         DepositAsync(mailboxId, packet, false, ct);
 

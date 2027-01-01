@@ -6,6 +6,14 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.17:** Login now checks the server before it opens your account.
+  When your server address is set, Kestrel waits for Tor and checks your
+  mailbox on the server. If Tor or the server is offline, Kestrel stays on
+  the login screen and shows an error. A new **Change server address**
+  button on the login screen fixes a saved address that no longer works.
+  A user with no server address can still log in to set it. All users,
+  messages, contacts and settings stay after the upgrade. The server did
+  not change.
 - **0.9.16:** Kestrel signs each message deposit with a separate account rate
   key. The server uses it for a per-sender deposit rate limit. When a deposit
   hits the limit (HTTP 429), Kestrel waits for the time the server asks and
@@ -59,7 +67,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.16-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.17-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The build script also checks the MSI tables: the data folder
 component is permanent, and no installed file, copy or remove rule
@@ -67,7 +75,7 @@ touches the data folder or `kestrel.vault`.
 
 ## Install
 
-1. Run `Kestrel-0.9.16-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.17-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
@@ -96,6 +104,11 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
 
 - Every start shows a login screen. Write your username and passphrase
   (key) and click **Login**.
+- When your server address is set, **Login** waits for Tor and checks the
+  server first. If the server is offline, Kestrel stays on the login screen
+  and shows an error. A user with no server address can still log in to
+  open Settings and add it. If the saved server address does not work,
+  click **Change server address** on the login screen to fix it.
 - Click **Create new user** to make a new Kestrel user. Write a username,
   a passphrase (8+ characters) and repeat the passphrase.
 - After login, the status bar shows when Kestrel downloads waiting messages

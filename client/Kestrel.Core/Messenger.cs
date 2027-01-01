@@ -198,17 +198,8 @@ public sealed class Messenger
     }
 
     /// <summary>Create the account mailbox on the relay if it does not exist yet.</summary>
-    public async Task EnsureMailboxAsync(CancellationToken ct = default)
-    {
-        try
-        {
-            await _relay.CreateMailboxAsync(Account.MailboxId, Account.ReadKey, ct).ConfigureAwait(false);
-        }
-        catch (RelayException e) when (e.StatusCode == 409)
-        {
-            // The mailbox already exists. That is fine.
-        }
-    }
+    public Task EnsureMailboxAsync(CancellationToken ct = default) =>
+        _relay.EnsureMailboxAsync(Account.MailboxId, Account.ReadKey, ct);
 
     public async Task SendTextAsync(Contact contact, string text, CancellationToken ct = default)
     {

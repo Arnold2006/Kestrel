@@ -31,7 +31,11 @@ messages and files, the server holds only sealed bytes that it cannot open.
 Tor is a network that hides your IP address. An IP address is the number that
 shows where a computer is on the internet.
 
-Kestrel includes its own `tor.exe`. It starts Tor when you unlock a user.
+Kestrel includes its own `tor.exe`. It starts Tor when you log in, after
+you type your username and passphrase. If your server address is set,
+Kestrel waits for Tor and checks the server before it opens your account.
+If the server is offline, it stays on the login screen and shows an error.
+Use **Change server address** on the login screen to fix a bad address.
 The top bar shows a light: green means Tor is ready, gray means it is
 starting, and red means Tor is off. All server traffic goes through Tor.
 

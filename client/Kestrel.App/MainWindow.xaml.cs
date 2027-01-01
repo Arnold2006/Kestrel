@@ -191,6 +191,8 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _netLock = new(1, 1);
     private TorRunner? _tor;
     private TorState _torState = TorState.Disconnected;
+    private TaskCompletionSource<TorState>? _torReady;
+    private bool _sessionStarted;
     private bool _closing;
     private static readonly Brush TorOnBrush = new SolidColorBrush(Color.FromRgb(0x4A, 0xDE, 0x80));
     private static readonly Brush TorWaitBrush = new SolidColorBrush(Color.FromRgb(0x8E, 0x99, 0xAD));
@@ -229,18 +231,21 @@ public partial class MainWindow : Window
         LoginNameBox.Text = "";
         UnlockBox.Password = "";
         SetError(UnlockError, "");
+        ChangeServerButton.Visibility = Visibility.Collapsed;
     }
 
     // ---------- Tor ----------
 
     private void StartTor()
     {
+        _torReady = new TaskCompletionSource<TorState>(TaskCreationOptions.RunContinuationsAsynchronously);
         var exe = Path.Combine(AppContext.BaseDirectory, "Tor", "tor.exe");
         if (!File.Exists(exe))
         {
             _torState = TorState.Failed;
             SetTorUi(TorState.Failed, 0);
             StatusText.Text = "Tor is missing from the Kestrel folder.";
+            _torReady.TrySetResult(TorState.Failed);
             return;
         }
         try
@@ -266,9 +271,12 @@ public partial class MainWindow : Window
     {
         _torState = state;
         SetTorUi(state, 0);
+        if (state is TorState.Connected or TorState.Failed or TorState.Disconnected)
+            _torReady?.TrySetResult(state);
         if (state == TorState.Connected)
         {
-            await ResumeWithTorAsync();
+            if (_sessionStarted)
+                await ResumeWithTorAsync();
         }
         else
         {
@@ -276,14 +284,15 @@ public partial class MainWindow : Window
             _relay?.Dispose();
             _relay = null;
             _messenger = null;
-            if (_store?.Account is not null && MainPanel.Visibility == Visibility.Visible)
+            if (_sessionStarted)
                 StatusText.Text = state == TorState.Failed ? "Tor is off. Kestrel will try again." : "Connecting to Tor…";
-            if (state == TorState.Failed && !_closing) RetryTorLater();
+            if (state == TorState.Failed && !_closing && _sessionStarted) RetryTorLater();
         }
     }
 
     private void StopTor()
     {
+        _torReady?.TrySetResult(TorState.Disconnected);
         _tor?.Dispose();
         _tor = null;
         _torState = TorState.Disconnected;
@@ -299,7 +308,7 @@ public partial class MainWindow : Window
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            if (!_closing && _store?.Account is not null && _dataDir.Length > 0) StartTor();
+            if (!_closing && _sessionStarted) StartTor();
         };
         timer.Start();
     }
@@ -382,16 +391,19 @@ public partial class MainWindow : Window
 
     private void UnlockBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) UnlockButton_Click(sender, e);
+        if (e.Key == Key.Enter && UnlockButton.IsEnabled) UnlockButton_Click(sender, e);
     }
 
     private async void UnlockButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!UnlockButton.IsEnabled) return;
         var name = LoginNameBox.Text.Trim();
         var pass = UnlockBox.Password;
         if (name.Length == 0) { SetError(UnlockError, "Write your username."); return; }
         if (pass.Length == 0) { SetError(UnlockError, "Write your passphrase."); return; }
         UnlockButton.IsEnabled = false;
+        NewUserButton.IsEnabled = false;
+        ChangeServerButton.Visibility = Visibility.Collapsed;
         SetError(UnlockError, "");
         try
         {
@@ -405,28 +417,87 @@ public partial class MainWindow : Window
             UnlockBox.Password = "";
             StopTor();
             StartTor();
-            await StartSessionAsync();
+            if (_settings.HasRelayUrl)
+            {
+                SetError(UnlockError, "Connecting to Tor…");
+                if (!await WaitForTorAsync(TimeSpan.FromSeconds(30)))
+                {
+                    FailLogin("Tor did not connect. Check your internet connection and try again.", false);
+                    return;
+                }
+                SetError(UnlockError, "Checking the server…");
+                if (!await CheckServerAsync())
+                {
+                    FailLogin("Cannot reach the server. Check your internet connection and try again, or change the server address.", true);
+                    return;
+                }
+                SetError(UnlockError, "");
+            }
+            if (_closing || LoginPanel.Visibility != Visibility.Visible)
+            {
+                StopSession();
+                StopTor();
+                return;
+            }
+            await StartSessionAsync(mailboxChecked: _settings.HasRelayUrl);
             await ShowServerAddressReminderAsync();
         }
         catch (VaultException ex)
         {
             StopSession();
+            StopTor();
             SetError(UnlockError, ex.Message);
         }
         catch (Exception ex)
         {
             StopSession();
+            StopTor();
             SetError(UnlockError, "Could not open the user: " + ex.Message);
         }
         finally
         {
             UnlockButton.IsEnabled = true;
+            NewUserButton.IsEnabled = true;
         }
+    }
+
+    private void FailLogin(string message, bool offerServerChange)
+    {
+        StopSession();
+        StopTor();
+        SetError(UnlockError, message);
+        ChangeServerButton.Visibility = offerServerChange ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ChangeServerButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_dataDir.Length == 0 || !TryEditServerAddress()) return;
+        ChangeServerButton.Visibility = Visibility.Collapsed;
+        SetError(UnlockError, "Server address saved. Click Login to try again.");
+    }
+
+    private bool TryEditServerAddress()
+    {
+        if (_dataDir.Length == 0) return false;
+        var win = new SettingsWindow(_settings) { Owner = this };
+        if (win.ShowDialog() != true) return false;
+        try
+        {
+            win.Result.Save(_dataDir);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Settings not saved: " + ex.Message, "Kestrel",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+        _settings = win.Result;
+        return true;
     }
 
     // ---------- Session ----------
 
-    private async Task StartSessionAsync()
+    private async Task StartSessionAsync(bool mailboxChecked = false)
     {
         if (_store?.Account is null || _vault is null) return;
 
@@ -473,16 +544,57 @@ public partial class MainWindow : Window
         RefreshMessages();
         UpdateComposerState();
         ShowPanel(MainPanel);
+        _sessionStarted = true;
         UpdateEmptyHint();
-        await ResumeWithTorAsync();
+        await ResumeWithTorAsync(mailboxChecked);
     }
 
-    private async Task ResumeWithTorAsync()
+    private async Task<bool> WaitForTorAsync(TimeSpan timeout)
+    {
+        if (_closing) return false;
+        if (_torState == TorState.Connected) return true;
+        var ready = _torReady;
+        if (ready is null || _torState is TorState.Failed or TorState.Disconnected) return false;
+        try
+        {
+            var state = await ready.Task.WaitAsync(timeout).ConfigureAwait(true);
+            return state == TorState.Connected;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> CheckServerAsync()
+    {
+        if (_closing || _torState != TorState.Connected || _tor is null || !_settings.HasRelayUrl ||
+            _store?.Account is null) return false;
+        RelayClient? relay = null;
+        try
+        {
+            relay = new RelayClient(_settings.RelayUrl, _tor.SocksUrl);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await relay.EnsureMailboxAsync(_store.Account.MailboxId, _store.Account.ReadKey, timeout.Token)
+                .ConfigureAwait(true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            relay?.Dispose();
+        }
+    }
+
+    private async Task ResumeWithTorAsync(bool mailboxChecked = false)
     {
         if (_store?.Account is null || _vault is null) return;
         if (_torState != TorState.Connected)
         {
-            if (MainPanel.Visibility == Visibility.Visible)
+            if (_sessionStarted)
                 StatusText.Text = _torState == TorState.Failed ? "Tor is off. Kestrel will try again." : "Connecting to Tor…";
             return;
         }
@@ -497,16 +609,19 @@ public partial class MainWindow : Window
             return;
         }
         var messenger = _messenger!;
-        try
+        if (!mailboxChecked)
         {
-            await messenger.EnsureMailboxAsync();
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = "Cannot reach the server now. Kestrel will try again. (" + ex.Message + ")";
-            StartTimers();
-            await Task.Run(() => ReceiveTick());
-            return;
+            try
+            {
+                await messenger.EnsureMailboxAsync();
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "Cannot reach the server now. Kestrel will try again. (" + ex.Message + ")";
+                StartTimers();
+                await Task.Run(() => ReceiveTick());
+                return;
+            }
         }
         StartTimers();
         ResetDownloadTracking();
@@ -574,6 +689,7 @@ public partial class MainWindow : Window
 
     private void StopSession()
     {
+        _sessionStarted = false;
         ResetDownloadTracking();
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
@@ -1924,19 +2040,7 @@ public partial class MainWindow : Window
     private async Task OpenSettingsAsync()
     {
         if (_store is null || _vault is null) return;
-        var win = new SettingsWindow(_settings) { Owner = this };
-        if (win.ShowDialog() != true) return;
-        try
-        {
-            win.Result.Save(_dataDir);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show("Settings not saved: " + ex.Message, "Kestrel",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-        _settings = win.Result;
+        if (!TryEditServerAddress()) return;
         StopTimersOnly();
         StatusText.Text = "Settings saved. Connecting…";
         await ResumeWithTorAsync();
