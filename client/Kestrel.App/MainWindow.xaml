@@ -56,8 +56,6 @@
                 <TextBlock x:Name="UnlockError" Foreground="{StaticResource DangerBrush}" TextWrapping="Wrap" Margin="0,10,0,0"/>
                 <Button x:Name="UnlockButton" Content="Login" Style="{StaticResource PrimaryButton}"
                         Margin="0,18,0,0" Click="UnlockButton_Click"/>
-                <Button x:Name="ChangeServerButton" Content="Change server address" Margin="0,10,0,0"
-                        Visibility="Collapsed" Click="ChangeServerButton_Click"/>
                 <Button x:Name="NewUserButton" Content="Create new user" Margin="0,10,0,0"
                         Click="NewUserButton_Click"/>
                 <Button Content="About Kestrel" Margin="0,10,0,0" Click="AboutButton_Click"/>
