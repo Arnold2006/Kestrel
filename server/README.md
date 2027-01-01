@@ -59,6 +59,10 @@ The binary is `kestrel-server-amd64`.
 3. Open a new SSH login to check that it still works.
 4. Run `reboot` once to apply all kernel settings.
 
+Automatic security updates are on, but automatic reboot is off. On a server
+with an encrypted disk, a reboot waits at boot until someone types the disk
+password.
+
 After the reboot, check the services and read the onion address:
 
 ```
@@ -207,6 +211,9 @@ startup log shows the active rate limits.
 
    The installer stops the service, installs the new binary and config, fixes
    folder owners, updates the systemd unit and starts the service again.
+   It turns off automatic reboots and cancels a reboot that an older install
+   scheduled. On a server with an encrypted disk, a reboot waits at boot
+   until someone types the disk password.
 5. The installer raises old default mailbox limits (`5000` and `67108864`).
    It also adds the new rate-limit keys to an old config and keeps custom
    values. If you use custom mailbox limits, edit

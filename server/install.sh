@@ -7,7 +7,8 @@
 #   - Replaces any firewall with a default-deny nftables ruleset
 #   - Applies kernel and network hardening (sysctl), module blacklist,
 #     disables core dumps, hardening of sudo/PAM/passwords
-#   - Turns on automatic security updates, auditd, AppArmor, chrony
+#   - Turns on automatic security updates (automatic reboot stays off), auditd,
+#     AppArmor, chrony
 #   - Disables and masks common unneeded services
 #   - Installs Tor and publishes Kestrel Server as a v3 onion service
 #   - Creates the 'kestrel' system user, folders and a sandboxed systemd unit
@@ -369,9 +370,9 @@ Unattended-Upgrade::Package-Blacklist {
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-New-Unused-Dependencies "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
-Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
-Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+# Encrypted servers wait for a person to enter the disk password at boot.
+# Install security updates, but do not reboot automatically.
+Unattended-Upgrade::Automatic-Reboot "false";
 Unattended-Upgrade::MinimalSteps "true";
 EOF
 cat > /etc/apt/apt.conf.d/99-kestrel-apt <<'EOF'
@@ -379,6 +380,12 @@ APT::Get::AllowUnauthenticated "false";
 Acquire::AllowInsecureRepositories "false";
 Acquire::AllowDowngradeToInsecureRepositories "false";
 EOF
+if [ -e /run/systemd/shutdown/scheduled ]; then
+  shutdown -c >/dev/null 2>&1 || true
+  if [ -e /run/systemd/shutdown/scheduled ]; then
+    warn "A reboot is still scheduled. Cancel it with: shutdown -c"
+  fi
+fi
 systemctl enable --now unattended-upgrades >/dev/null 2>&1 || warn "unattended-upgrades did not start"
 
 # ----------------------------- auditd ---------------------------------------
@@ -668,7 +675,7 @@ cat <<EOF
  Firewall:                 default deny inbound; no public ports
  Kernel + module policy:   active now; full effect after reboot
  Journal:                  RAM only (no logs after reboot)
- Auto security updates:    on, auto-reboot at 03:30 if needed
+ Auto security updates:    on, automatic reboot off
  Kestrel Server files:     ${KESTREL_SERVER_DIR}
  Kestrel Server mailboxes: ${KESTREL_MAILBOX_DIR}
  Kestrel Server service:   $([ "$HAVE_BIN" = "1" ] && echo "enabled" || echo "not installed yet (no binary)")
