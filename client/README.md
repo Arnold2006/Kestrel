@@ -8,10 +8,11 @@ cannot read them.
 
 - **Unreleased:** Kestrel now runs on .NET 10 LTS. The MSI includes the
   .NET 10 runtime, so users do not need to install .NET. The build now
-  uses only nuget.org, locks exact package versions and hashes, and
-  checks for outdated and vulnerable packages. It also verifies the
-  bundled `tor.exe`, `geoip` and `geoip6` files against the official
-  Tor expert bundle 16.0.4 checksums. The server did not change.
+  uses only nuget.org and locks exact package versions and hashes; a
+  separate `check-packages.ps1` script reports outdated and vulnerable
+  packages. The build also verifies the bundled `tor.exe`, `geoip` and
+  `geoip6` files against the official Tor expert bundle 16.0.4
+  checksums. The server did not change.
 - **0.9.18:** Login now opens your local user folder first and starts Tor
   and the server check in the background. You can read your saved messages
   and media while the server is offline. The **Send** button and the **+**
