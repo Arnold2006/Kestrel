@@ -6,6 +6,17 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.22:** You can now delete an account from the app. Log in, open
+  **Settings**, click **Delete account…** and write your passphrase. Kestrel
+  stops Tor, waits for background network work, moves the user folder aside
+  and deletes it without following links. This removes the vault, contacts,
+  messages, pictures, files, settings and Tor data from this computer. The
+  server did not change: messages and files waiting on the server expire
+  after the server time limit (14 days by default), and other people keep
+  their own copies. A new user with the same name starts a new account with
+  new keys. Existing users, messages, contacts and settings stay after the
+  upgrade. If some files stay locked during cleanup, Kestrel names the
+  leftover folder.
 - **0.9.21:** Internal cleanup only. Incoming message handling now uses its
   own class, and retry waits now use one shared helper. Messages, contacts,
   pictures, protocol and retry timing stay the same. The server did not
@@ -110,7 +121,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.21-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.22-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The client and MSI version is set once in
 `Directory.Build.props`. The build script checks that the published
@@ -121,7 +132,7 @@ also checks that the MSI includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.21-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.22-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
