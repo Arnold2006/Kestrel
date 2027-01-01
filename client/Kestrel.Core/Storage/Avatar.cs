@@ -9,6 +9,14 @@ public static class AvatarLimits
     /// <summary>Largest image file a user can pick before Kestrel makes it smaller.</summary>
     public const int MaxInputBytes = 10 * 1024 * 1024;
 
+    /// <summary>True when the sealed local avatar file exists, opens and holds a valid image.</summary>
+    internal static bool IsUsableStoredAvatar(MediaStore? media, string mediaId)
+    {
+        if (media is null || string.IsNullOrWhiteSpace(mediaId)) return false;
+        try { return IsValidImage(media.Read(mediaId)); }
+        catch { return false; }
+    }
+
     /// <summary>True when the bytes start with a JPEG, PNG, GIF, WebP, BMP or TIFF header.</summary>
     public static bool IsValidImage(byte[]? data)
     {
