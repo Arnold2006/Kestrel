@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -96,6 +97,61 @@ func depositSignText(id string, highPriority bool, body []byte) []byte {
 	return []byte("kestrel-deposit-v1\n" + id + "\n" + priority + "\n" + hex.EncodeToString(sum[:]))
 }
 
+// ed25519P is the field prime 2^255 - 19.
+var ed25519P = func() *big.Int {
+	p := new(big.Int).Lsh(big.NewInt(1), 255)
+	return p.Sub(p, big.NewInt(19))
+}()
+
+// ed25519SmallOrderY holds the y-coordinates modulo p of the eight points
+// with order 1, 2, 4 or 8 on edwards25519. The values are little-endian
+// encodings with the sign bit clear.
+var ed25519SmallOrderY = func() [5]*big.Int {
+	le := []string{
+		"0000000000000000000000000000000000000000000000000000000000000000",
+		"0100000000000000000000000000000000000000000000000000000000000000",
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	}
+	var out [5]*big.Int
+	for i, s := range le {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			panic(err)
+		}
+		for j, k := 0, len(b)-1; j < k; j, k = j+1, k-1 {
+			b[j], b[k] = b[k], b[j]
+		}
+		out[i] = new(big.Int).SetBytes(b)
+	}
+	return out
+}()
+
+// isSmallOrderEd25519 reports whether enc is the encoding of a small-order
+// point. Go's crypto/ed25519.Verify accepts such points in some signatures,
+// for example an all-zero sender key and signature, so the server rejects
+// them before calling Verify. The sign bit does not change the order, and
+// non-canonical y values are reduced modulo p as crypto/ed25519 does.
+func isSmallOrderEd25519(enc []byte) bool {
+	if len(enc) != ed25519.PublicKeySize {
+		return false
+	}
+	var be [32]byte
+	for i := 0; i < 32; i++ {
+		be[31-i] = enc[i]
+	}
+	be[0] &= 0x7f
+	y := new(big.Int).SetBytes(be[:])
+	y.Mod(y, ed25519P)
+	for _, sy := range ed25519SmallOrderY {
+		if y.Cmp(sy) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // verifySender checks the optional deposit signature headers. It returns the
 // sender rate public key as lowercase hex, or "" for an unsigned deposit.
 // ok is false when the headers are present but not valid.
@@ -114,6 +170,9 @@ func verifySender(r *http.Request, id string, highPriority bool, body []byte) (s
 	}
 	sig, err := hex.DecodeString(sigHex)
 	if err != nil || len(sig) != ed25519.SignatureSize {
+		return "", false
+	}
+	if isSmallOrderEd25519(pub) || isSmallOrderEd25519(sig[:ed25519.PublicKeySize]) {
 		return "", false
 	}
 	if !ed25519.Verify(ed25519.PublicKey(pub), depositSignText(id, highPriority, body), sig) {

@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha512"
 	"encoding/hex"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -178,6 +180,128 @@ func TestSignedDepositAndBadSignature(t *testing.T) {
 	resp, _ = doReq(t, "POST", url, body, h)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("upper-case signed high priority: got %d", resp.StatusCode)
+	}
+}
+
+// identityRTestSignature builds a signature with R = identity and
+// S = k*x mod L. It passes crypto/ed25519.Verify but must be rejected by the
+// server because R is a small-order point.
+func identityRTestSignature(k testRateKey, msg []byte) []byte {
+	leBig := func(b []byte) *big.Int {
+		rev := make([]byte, len(b))
+		for i := range b {
+			rev[len(b)-1-i] = b[i]
+		}
+		return new(big.Int).SetBytes(rev)
+	}
+	h := sha512.Sum512(k.priv[:ed25519.SeedSize])
+	xBytes := append([]byte(nil), h[:32]...)
+	xBytes[0] &= 248
+	xBytes[31] &= 127
+	xBytes[31] |= 64
+	x := leBig(xBytes)
+
+	R := make([]byte, 32)
+	R[0] = 1
+	kh := sha512.New()
+	kh.Write(R)
+	kh.Write(k.pub)
+	kh.Write(msg)
+	kScalar := leBig(kh.Sum(nil))
+	order, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+	kScalar.Mod(kScalar, order)
+	S := new(big.Int).Mod(new(big.Int).Mul(kScalar, x), order)
+
+	sig := make([]byte, ed25519.SignatureSize)
+	copy(sig, R)
+	sb := S.Bytes()
+	for i := range sb {
+		sig[32+i] = sb[len(sb)-1-i]
+	}
+	return sig
+}
+
+func TestSmallOrderSenderKeysAndSignaturesRejected(t *testing.T) {
+	_, _, ts := testServer(t, time.Hour)
+	id := strings.Repeat("ab", 32)
+	auth := createTestMailbox(t, ts, id, hex.EncodeToString(bytes.Repeat([]byte{0x22}, 32)))
+	url := ts.URL + "/v1/mailboxes/" + id + "/messages"
+	body := []byte("x")
+
+	// The eight points of order 1, 2, 4 and 8 on edwards25519, their sign-bit
+	// variants, and non-canonical encodings that reduce to the same points.
+	smallOrder := []string{
+		"0000000000000000000000000000000000000000000000000000000000000000",
+		"0000000000000000000000000000000000000000000000000000000000000080",
+		"0100000000000000000000000000000000000000000000000000000000000000",
+		"0100000000000000000000000000000000000000000000000000000000000080",
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	}
+	zeroSig := strings.Repeat("00", ed25519.SignatureSize)
+	validSender := newTestRateKey(0x23)
+	for _, enc := range smallOrder {
+		raw, err := hex.DecodeString(enc)
+		if err != nil || len(raw) != ed25519.PublicKeySize {
+			t.Fatalf("bad test encoding %q", enc)
+		}
+		if !isSmallOrderEd25519(raw) {
+			t.Fatalf("isSmallOrderEd25519(%s) = false, want true", enc)
+		}
+
+		// Small-order sender key with a correctly sized signature.
+		h := map[string]string{senderHeader: enc, signatureHeader: zeroSig}
+		resp, _ := doReq(t, "POST", url, body, h)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("small-order sender %s: got %d, want 401", enc, resp.StatusCode)
+		}
+
+		// Valid sender key with a small-order R in the signature.
+		h = map[string]string{
+			senderHeader:    hex.EncodeToString(validSender.pub),
+			signatureHeader: enc + strings.Repeat("00", ed25519.SignatureSize/2),
+		}
+		resp, _ = doReq(t, "POST", url, body, h)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("small-order R %s: got %d, want 401", enc, resp.StatusCode)
+		}
+	}
+
+	// A crafted signature with R = identity passes crypto/ed25519.Verify, but
+	// the server must still reject the small-order R.
+	rKey := newTestRateKey(0x25)
+	signText := depositSignText(id, false, body)
+	crafted := identityRTestSignature(rKey, signText)
+	if !ed25519.Verify(rKey.pub, signText, crafted) {
+		t.Fatal("identity-R test signature does not pass crypto/ed25519.Verify")
+	}
+	h := map[string]string{
+		senderHeader:    hex.EncodeToString(rKey.pub),
+		signatureHeader: hex.EncodeToString(crafted),
+	}
+	resp, _ := doReq(t, "POST", url, body, h)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("identity-R crafted signature: got %d, want 401", resp.StatusCode)
+	}
+	if got := fetchTestPackets(t, ts, id, auth); len(got) != 0 {
+		t.Fatalf("small-order deposits were stored: got %d packets, want 0", len(got))
+	}
+
+	// A normal rate key is still accepted.
+	key := newTestRateKey(0x24)
+	if isSmallOrderEd25519(key.pub) {
+		t.Fatal("normal rate key reported as small-order")
+	}
+	resp, _ = doReq(t, "POST", url, body, signedDepositHeaders(key, id, false, body))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("normal signed deposit: got %d, want 201", resp.StatusCode)
 	}
 }
 

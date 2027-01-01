@@ -137,9 +137,11 @@ no header is `normal`. There is no timestamp in the signed text, so clock
 differences do not break deposits. A replay only repeats the same packet.
 
 If the two headers are missing, the deposit is unsigned. If one header is
-missing or the signature is wrong, the server returns `401`. A signature does
-not prove the sender is a real person: anyone can make a new rate key for
-free. The shared limits below keep that case bounded.
+missing or the signature is wrong, the server returns `401`. The server also
+rejects small-order sender keys and small-order signature points, including
+an all-zero key and signature. A signature does not prove the sender is a
+real person: anyone can make a new rate key for free. The shared limits below
+keep that case bounded.
 
 Each deposit must pass every bucket that applies to it. A bucket holds one
 minute of allowance and refills once per second (in 1/60 steps). Limits are
