@@ -8,12 +8,18 @@ public partial class SettingsWindow : Window
 {
     public AppSettings Result { get; private set; }
     public bool DeleteAccountRequested { get; private set; }
+    public bool StartWithWindows { get; private set; }
+    public bool StartupChanged { get; private set; }
+    private readonly bool _startupWasEnabled;
 
     public SettingsWindow(AppSettings current)
     {
         InitializeComponent();
         Theme.UseDarkTitleBar(this);
         RelayBox.Text = current.RelayUrl;
+        _startupWasEnabled = StartupRegistration.IsEnabled();
+        StartWithWindows = _startupWasEnabled;
+        StartWithWindowsBox.IsChecked = _startupWasEnabled;
         Result = current;
     }
 
@@ -32,6 +38,8 @@ public partial class SettingsWindow : Window
                 return;
             }
         }
+        StartWithWindows = StartWithWindowsBox.IsChecked == true;
+        StartupChanged = StartWithWindows != _startupWasEnabled;
         SettingsError.Text = "";
         RelayBox.Text = url;
         Result = new AppSettings

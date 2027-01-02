@@ -182,6 +182,13 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   and add one.
 - Click **Create new user** to make a new Kestrel user. Write a username,
   a passphrase (8+ characters) and repeat the passphrase.
+- To make Kestrel open when you sign in to Windows, open **Settings** and
+  select **Start Kestrel when Windows starts**. Kestrel opens the login
+  screen. The option is for your Windows user and needs no administrator
+  rights. If you later turn Kestrel off in the Windows startup app list,
+  select the option again in Settings to turn it back on. Uninstall does
+  not remove the startup entry, so clear the option before you uninstall
+  Kestrel.
 - After login, the status bar shows when Kestrel downloads waiting messages
   and files. It first shows **Connected. Checking for new messages and
   files…**, then **Downloading messages and files…**. While it receives a
@@ -577,6 +584,10 @@ The app needs an internet connection.
   are added there.
 - Data folder: the installer base folder is used as it is; a missing
   or relative installer value falls back to the default folder.
+- Start with Windows: the startup command quotes the program path and
+  rejects a missing or relative path. The current-user startup value is
+  added, removed, ignores an entry for another path, and clears a Windows
+  startup app disable flag.
 - Users: the user folder is `<base>\<username>`; two users log in with
   their own username and passphrase at the same time; duplicate names
   (ignoring case) and bad usernames are rejected; an old root vault moves

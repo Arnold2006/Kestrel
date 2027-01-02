@@ -2124,9 +2124,30 @@ public partial class MainWindow : Window
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
+        var startupError = "";
+        if (win.StartupChanged)
+        {
+            try
+            {
+                StartupRegistration.SetEnabled(win.StartWithWindows, Environment.ProcessPath);
+            }
+            catch (Exception ex)
+            {
+                startupError = ex.Message;
+            }
+        }
         _settings = win.Result;
         StopTimersOnly();
-        StatusText.Text = "Settings saved. Connecting…";
+        if (startupError.Length > 0)
+        {
+            MessageBox.Show("Settings saved, but the startup option was not saved: " + startupError,
+                "Kestrel", MessageBoxButton.OK, MessageBoxImage.Warning);
+            StatusText.Text = "Settings saved. The startup option was not saved.";
+        }
+        else
+        {
+            StatusText.Text = "Settings saved. Connecting…";
+        }
         await ResumeWithTorAsync();
     }
 

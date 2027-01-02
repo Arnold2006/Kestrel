@@ -1,5 +1,6 @@
 using Kestrel.Core.Net;
 using Kestrel.Core.Storage;
+using Microsoft.Win32;
 using Xunit;
 
 namespace Kestrel.Core.Tests;
@@ -70,5 +71,86 @@ public class DataDirTests
         Assert.Throws<ArgumentException>(() => RelayClient.NormalizeBaseUrl("https://" + new string('a', 40) + ".onion:8422"));
         Assert.Throws<ArgumentException>(() => RelayClient.NormalizeBaseUrl("http://user:pass@example.com:8422"));
         Assert.Throws<ArgumentException>(() => RelayClient.NormalizeBaseUrl("http://example.com:8422/?x=1"));
+    }
+
+    private sealed class TestRegistryRoot : IDisposable
+    {
+        public string Root { get; } = @"Software\KestrelTests-" + Guid.NewGuid().ToString("N");
+        public string Run => Root + @"\Run";
+        public string Approved => Root + @"\Approved";
+
+        public void Dispose()
+        {
+            try { Registry.CurrentUser.DeleteSubKeyTree(Root, throwOnMissingSubKey: false); }
+            catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public void Startup_command_quotes_the_program_path()
+    {
+        Assert.Equal("\"C:\\Program Files\\Kestrel\\Kestrel.exe\"",
+            StartupRegistration.RunCommand(@"C:\Program Files\Kestrel\Kestrel.exe"));
+        Assert.Throws<ArgumentException>(() => StartupRegistration.RunCommand(""));
+        Assert.Throws<ArgumentException>(() => StartupRegistration.RunCommand(null));
+        Assert.Throws<ArgumentException>(() => StartupRegistration.RunCommand(@"Kestrel.exe"));
+        Assert.Throws<ArgumentException>(() => StartupRegistration.RunCommand(@"relative\Kestrel.exe"));
+    }
+
+    [Fact]
+    public void Startup_option_adds_and_removes_the_current_user_run_value()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var test = new TestRegistryRoot();
+        var exe = @"C:\Program Files\Kestrel\Kestrel.exe";
+        Assert.False(StartupRegistration.IsEnabled(test.Run, test.Approved, exe));
+
+        StartupRegistration.SetEnabled(true, exe, test.Run, test.Approved);
+        Assert.True(StartupRegistration.IsEnabled(test.Run, test.Approved, exe));
+        using (var key = Registry.CurrentUser.OpenSubKey(test.Run))
+            Assert.Equal("\"" + exe + "\"", key?.GetValue(StartupRegistration.ValueName));
+
+        // A value for another program path is not this Kestrel.
+        Assert.False(StartupRegistration.IsEnabled(test.Run, test.Approved, @"C:\Other\Kestrel.exe"));
+
+        StartupRegistration.SetEnabled(false, exe, test.Run, test.Approved);
+        Assert.False(StartupRegistration.IsEnabled(test.Run, test.Approved, exe));
+        StartupRegistration.SetEnabled(false, exe, test.Run, test.Approved);
+        Assert.False(StartupRegistration.IsEnabled(test.Run, test.Approved, exe));
+    }
+
+    [Fact]
+    public void Startup_option_clears_a_task_manager_disable_flag()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var test = new TestRegistryRoot();
+        var exe = @"C:\Program Files\Kestrel\Kestrel.exe";
+        using (var run = Registry.CurrentUser.CreateSubKey(test.Run))
+            run.SetValue(StartupRegistration.ValueName, "\"C:\\Old\\Kestrel.exe\"");
+        using (var approved = Registry.CurrentUser.CreateSubKey(test.Approved))
+            approved.SetValue(StartupRegistration.ValueName, new byte[] { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+
+        // Windows disabled the entry in the startup app list.
+        Assert.False(StartupRegistration.IsEnabled(test.Run, test.Approved, @"C:\Old\Kestrel.exe"));
+        Assert.False(StartupRegistration.IsEnabled(test.Run, test.Approved, exe));
+
+        StartupRegistration.SetEnabled(true, exe, test.Run, test.Approved);
+        Assert.True(StartupRegistration.IsEnabled(test.Run, test.Approved, exe));
+        using (var run = Registry.CurrentUser.OpenSubKey(test.Run))
+            Assert.Equal("\"" + exe + "\"", run?.GetValue(StartupRegistration.ValueName));
+        using (var approved = Registry.CurrentUser.OpenSubKey(test.Approved))
+            Assert.Null(approved?.GetValue(StartupRegistration.ValueName));
+    }
+
+    [Fact]
+    public void Startup_option_rejects_a_missing_program_path()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var test = new TestRegistryRoot();
+        var exe = @"C:\Program Files\Kestrel\Kestrel.exe";
+        Assert.Throws<ArgumentException>(() => StartupRegistration.SetEnabled(true, "", test.Run, null));
+        Assert.False(StartupRegistration.IsEnabled(test.Run, null, exe));
+        using (var key = Registry.CurrentUser.OpenSubKey(test.Root))
+            Assert.Null(key);
     }
 }

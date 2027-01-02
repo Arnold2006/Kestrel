@@ -79,3 +79,98 @@ public sealed class AppSettings
         File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOpts));
     }
 }
+
+/// <summary>
+/// The "Start Kestrel when Windows starts" option for the signed-in Windows
+/// user. Kestrel writes its program path to the current-user Run key. No
+/// administrator rights are needed.
+/// </summary>
+public static class StartupRegistration
+{
+    internal const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    internal const string ApprovedKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    internal const string ValueName = "Kestrel";
+
+    /// <summary>Command line for the Windows Run key. Quotes keep spaces in the path.</summary>
+    internal static string RunCommand(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !Path.IsPathFullyQualified(exePath))
+            throw new ArgumentException("Kestrel needs the full path of its program file for startup.");
+        return "\"" + Path.GetFullPath(exePath) + "\"";
+    }
+
+    /// <summary>True when the current Windows user starts this Kestrel at sign-in.</summary>
+    public static bool IsEnabled() => IsEnabled(RunKeyPath, ApprovedKeyPath, Environment.ProcessPath);
+
+    internal static bool IsEnabled(string runKeyPath, string? approvedKeyPath, string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return false;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(runKeyPath);
+            if (key?.GetValue(ValueName) is not string value) return false;
+            var expected = RunCommand(exePath);
+            if (!string.Equals(value.Trim(), expected, StringComparison.OrdinalIgnoreCase)) return false;
+            if (approvedKeyPath is not null && IsDisabledInStartupApps(approvedKeyPath)) return false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Add or remove Kestrel in the startup list of the current Windows user.</summary>
+    public static void SetEnabled(bool enabled, string? exePath) =>
+        SetEnabled(enabled, exePath, RunKeyPath, ApprovedKeyPath);
+
+    internal static void SetEnabled(bool enabled, string? exePath, string runKeyPath, string? approvedKeyPath)
+    {
+        var command = enabled ? RunCommand(exePath) : null;
+
+        // Task Manager and Windows Settings keep a separate disabled flag.
+        // Clear it before the Run value is written so that turning the option
+        // on works again. A failure here stops the save.
+        if (enabled && approvedKeyPath is not null)
+        {
+            using var approved = Registry.CurrentUser.OpenSubKey(approvedKeyPath, writable: true);
+            approved?.DeleteValue(ValueName, throwOnMissingValue: false);
+        }
+
+        using var key = Registry.CurrentUser.CreateSubKey(runKeyPath, writable: true)
+            ?? throw new InvalidOperationException("Kestrel could not open the Windows startup settings.");
+        if (enabled)
+        {
+            key.SetValue(ValueName, command!, RegistryValueKind.String);
+        }
+        else
+        {
+            key.DeleteValue(ValueName, throwOnMissingValue: false);
+            if (approvedKeyPath is not null)
+            {
+                try
+                {
+                    using var approved = Registry.CurrentUser.OpenSubKey(approvedKeyPath, writable: true);
+                    approved?.DeleteValue(ValueName, throwOnMissingValue: false);
+                }
+                catch
+                {
+                    // The Run value is gone, so Kestrel will not start at sign-in.
+                }
+            }
+        }
+    }
+
+    private static bool IsDisabledInStartupApps(string approvedKeyPath)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(approvedKeyPath);
+            return key?.GetValue(ValueName) is byte[] data && data.Length > 0 && (data[0] & 1) == 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}
