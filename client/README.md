@@ -214,6 +214,13 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   also plays one sound. To turn the sound off, open **Settings** and turn
   off **Play a sound when a new message arrives**. The setting is saved for
   your Kestrel user. The sound uses your Windows sound settings.
+- When a new message arrives in a contact or group that you are not
+  viewing, Kestrel shows a small blue dot on that contact or group. Open
+  the chat to read the message and clear the dot. If a message arrives in
+  the open chat while the Kestrel window is not active or is minimized,
+  the dot stays until you return to Kestrel. Kestrel saves the dots, so
+  they stay after you lock, close or restart Kestrel until you read that
+  chat.
 - After login, the status bar shows when Kestrel downloads waiting messages
   and files. It first shows **Connected. Checking for new messages and
   files…**, then **Downloading messages and files…**. While it receives a
@@ -618,6 +625,10 @@ The app needs an internet connection.
   new message plays one sound when the option is on and stays quiet when
   it is off. A burst that spans several full receive batches plays one
   sound, and a later message plays again.
+- Unread marks: a new incoming direct or group message sets and saves the
+  unread dot on that contact or group only. Sending a message does not set
+  the dot. Clearing the dot is saved, and an older saved store without the
+  field opens with no dots.
 - Users: the user folder is `<base>\<username>`; two users log in with
   their own username and passphrase at the same time; duplicate names
   (ignoring case) and bad usernames are rejected; an old root vault moves

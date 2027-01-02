@@ -426,6 +426,43 @@ public class MessengerTests
     }
 
     [Fact]
+    public async Task Incoming_message_marks_the_chat_unread_and_saves_until_read()
+    {
+        using var relay = new FakeRelay();
+        var (aliceAcc, aliceStore, aliceVault, aliceRelay) = NewUser("Alice", relay.BaseUrl);
+        var (bobAcc, bobStore, bobVault, bobRelay) = NewUser("Bob", relay.BaseUrl);
+        using var _1 = aliceRelay;
+        using var _2 = bobRelay;
+        var alice = new Messenger(aliceStore, aliceRelay, () => aliceVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(aliceStore)));
+        var bob = new Messenger(bobStore, bobRelay, () => bobVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(bobStore)));
+        await alice.EnsureMailboxAsync();
+        await bob.EnsureMailboxAsync();
+
+        var bobInAlice = AddContact(aliceStore, Invite.Parse(AccountFactory.MakeInvite(bobAcc).ToCode()), "Bob");
+        var aliceInBob = AddContact(bobStore, Invite.Parse(AccountFactory.MakeInvite(aliceAcc).ToCode()), "Alice");
+        Assert.False(aliceInBob.HasUnread);
+
+        await alice.SendTextAsync(bobInAlice, "Hello Bob");
+        Assert.False(bobInAlice.HasUnread);
+        var got = await bob.ReceiveAsync();
+        Assert.Single(got.Messages);
+        Assert.True(aliceInBob.HasUnread);
+
+        var saved = System.Text.Json.JsonSerializer.Deserialize<StoreData>(bobVault.ReadStoreJson())!;
+        Assert.True(saved.Contacts.Single(c => c.UserId == aliceAcc.UserId).HasUnread);
+
+        // Opening the chat clears the mark and saves it.
+        aliceInBob.HasUnread = false;
+        bobVault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(bobStore));
+        var afterRead = System.Text.Json.JsonSerializer.Deserialize<StoreData>(bobVault.ReadStoreJson())!;
+        Assert.False(afterRead.Contacts.Single(c => c.UserId == aliceAcc.UserId).HasUnread);
+
+        // An older saved contact without the field opens with no dot.
+        var old = System.Text.Json.JsonSerializer.Deserialize<Contact>("{\"Name\":\"Old\"}")!;
+        Assert.False(old.HasUnread);
+    }
+
+    [Fact]
     public async Task UnknownSenderPacketIsDropped()
     {
         using var relay = new FakeRelay();

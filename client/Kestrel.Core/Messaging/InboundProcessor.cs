@@ -121,6 +121,7 @@ internal sealed class InboundProcessor
             foreach (var (contact, msg) in state.NewPackets)
             {
                 contact.Messages.Add(msg);
+                contact.HasUnread = true;
                 result.Messages.Add((contact, msg));
             }
             result.AddedContacts.AddRange(state.AddedContacts);
@@ -133,6 +134,7 @@ internal sealed class InboundProcessor
             foreach (var (group, msg) in state.NewGroupMessages)
             {
                 group.Messages.Add(msg);
+                group.HasUnread = true;
                 result.GroupMessages.Add((group, msg));
             }
             // Save even when only part of a media transfer arrived: the ratchet state changed.

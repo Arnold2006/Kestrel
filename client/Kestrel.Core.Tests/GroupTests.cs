@@ -266,6 +266,39 @@ public class GroupTests
     }
 
     [Fact]
+    public async Task Receiving_a_group_message_marks_only_that_group_unread()
+    {
+        using var s = await MakeGroupAsync();
+        var aliceGroup = s.Group;
+        var bobGroup = Assert.Single(s.Bob.Store.Groups);
+        var caraGroup = Assert.Single(s.Cara.Store.Groups);
+        Assert.False(aliceGroup.HasUnread);
+        Assert.False(bobGroup.HasUnread);
+        Assert.False(caraGroup.HasUnread);
+
+        await s.Alice.Messenger.SendGroupTextAsync(aliceGroup, "Hi all");
+        Assert.False(aliceGroup.HasUnread);
+
+        var bobGot = await s.Bob.Messenger.ReceiveAsync();
+        Assert.Single(bobGot.GroupMessages);
+        Assert.True(bobGroup.HasUnread);
+        Assert.False(caraGroup.HasUnread);
+        Assert.False(s.Bob.Store.Contacts.Single(c => c.UserId == s.Alice.Account.UserId).HasUnread);
+
+        var saved = System.Text.Json.JsonSerializer.Deserialize<StoreData>(s.Bob.Vault.ReadStoreJson())!;
+        Assert.True(saved.Groups.Single(g => g.Id == bobGroup.Id).HasUnread);
+
+        bobGroup.HasUnread = false;
+        s.Bob.Vault.SaveStoreJson(System.Text.Json.JsonSerializer.Serialize(s.Bob.Store));
+        var afterRead = System.Text.Json.JsonSerializer.Deserialize<StoreData>(s.Bob.Vault.ReadStoreJson())!;
+        Assert.False(afterRead.Groups.Single(g => g.Id == bobGroup.Id).HasUnread);
+
+        var caraGot = await s.Cara.Messenger.ReceiveAsync();
+        Assert.Single(caraGot.GroupMessages);
+        Assert.True(caraGroup.HasUnread);
+    }
+
+    [Fact]
     public async Task CrossedGroupFirstMessagesKeepWorking()
     {
         using var s = await MakeGroupAsync();

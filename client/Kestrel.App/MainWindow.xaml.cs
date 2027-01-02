@@ -24,6 +24,7 @@ public sealed class ContactItem : INotifyPropertyChanged
     private string _statusText = "Last seen: unknown";
     private Brush _presenceBrush = OfflineBrush;
     private ImageSource? _avatar;
+    private bool _hasUnread;
 
     public required Contact Contact { get; init; }
     public string Name => Contact.Name;
@@ -66,6 +67,14 @@ public sealed class ContactItem : INotifyPropertyChanged
 
     public Visibility AvatarVisibility => _avatar is null ? Visibility.Collapsed : Visibility.Visible;
     public Visibility InitialVisibility => _avatar is null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility UnreadVisibility => _hasUnread ? Visibility.Visible : Visibility.Collapsed;
+
+    public void SetUnread(bool unread)
+    {
+        if (_hasUnread == unread) return;
+        _hasUnread = unread;
+        OnPropertyChanged(nameof(UnreadVisibility));
+    }
 
     public void SetPresence(bool online, string text)
     {
@@ -94,6 +103,15 @@ public sealed class GroupItem : INotifyPropertyChanged
     public string Initial => AvatarImage.InitialOf(Group.Name);
     public string CountText => Group.Members.Count == 1 ? "1 member" : $"{Group.Members.Count} members";
     public string MembersText => "Members: " + string.Join(", ", Group.Members.Select(m => Group.MemberName(m.UserId)));
+    private bool _hasUnread;
+    public Visibility UnreadVisibility => _hasUnread ? Visibility.Visible : Visibility.Collapsed;
+
+    public void SetUnread(bool unread)
+    {
+        if (_hasUnread == unread) return;
+        _hasUnread = unread;
+        OnPropertyChanged(nameof(UnreadVisibility));
+    }
 
     public void Refresh()
     {
@@ -210,6 +228,11 @@ public partial class MainWindow : Window
         GroupsList.ItemsSource = _groups;
         InvitesList.ItemsSource = _invites;
         Loaded += MainWindow_Loaded;
+        Activated += (_, _) => _ = MarkSelectedConversationReadAsync();
+        StateChanged += (_, _) =>
+        {
+            if (WindowState != WindowState.Minimized) _ = MarkSelectedConversationReadAsync();
+        };
         Closed += (_, _) => StopSession();
     }
 
@@ -466,10 +489,16 @@ public partial class MainWindow : Window
             foreach (var c in _store.Contacts.Where(c => !c.GroupOnly))
             {
                 var item = new ContactItem { Contact = c };
+                item.SetUnread(c.HasUnread);
                 ApplyContactAvatar(item);
                 _contacts.Add(item);
             }
-            foreach (var g in _store.Groups) _groups.Add(new GroupItem { Group = g });
+            foreach (var g in _store.Groups)
+            {
+                var item = new GroupItem { Group = g };
+                item.SetUnread(g.HasUnread);
+                _groups.Add(item);
+            }
             foreach (var i in _store.GroupInvites) _invites.Add(new InviteItem { Invite = i });
             UpdateGroupsHeader();
             if (_contacts.Count > 0)
@@ -492,6 +521,7 @@ public partial class MainWindow : Window
         ShowPanel(MainPanel);
         _sessionStarted = true;
         UpdateEmptyHint();
+        await MarkSelectedConversationReadAsync();
         await ResumeWithTorAsync();
     }
 
@@ -746,6 +776,7 @@ public partial class MainWindow : Window
                 {
                     if (_contacts.Any(i => i.Contact.UserId == contact.UserId)) continue;
                     var item = new ContactItem { Contact = contact };
+                    item.SetUnread(contact.HasUnread);
                     ApplyContactAvatar(item);
                     _contacts.Add(item);
                     addedNames.Add(contact.Name);
@@ -795,6 +826,39 @@ public partial class MainWindow : Window
                     if (firstAdded is not null) ContactsList.SelectedItem = firstAdded;
                 }
                 UpdateEmptyHint();
+                var readNow = IsActive && WindowState != WindowState.Minimized;
+                var unreadChanged = false;
+                foreach (var (contact, _) in got.Messages)
+                {
+                    var isOpen = _selected is not null &&
+                        string.Equals(_selected.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase);
+                    if (readNow && isOpen && contact.HasUnread)
+                    {
+                        contact.HasUnread = false;
+                        unreadChanged = true;
+                    }
+                    var item = _contacts.FirstOrDefault(i =>
+                        string.Equals(i.Contact.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+                    item?.SetUnread(contact.HasUnread);
+                }
+                foreach (var (group, _) in got.GroupMessages)
+                {
+                    var isOpen = _selectedGroup is not null &&
+                        string.Equals(_selectedGroup.Id, group.Id, StringComparison.OrdinalIgnoreCase);
+                    if (readNow && isOpen && group.HasUnread)
+                    {
+                        group.HasUnread = false;
+                        unreadChanged = true;
+                    }
+                    var item = _groups.FirstOrDefault(i =>
+                        string.Equals(i.Group.Id, group.Id, StringComparison.OrdinalIgnoreCase));
+                    item?.SetUnread(group.HasUnread);
+                }
+                if (unreadChanged)
+                {
+                    try { SaveStore(); }
+                    catch { /* The dot can show again next login. */ }
+                }
                 var newMessages = got.Messages.Count + got.GroupMessages.Count;
                 if (newMessages > 0) RefreshMessages();
                 _messageSound.OnReceiveBatch(newMessages, got.BatchFull, _settings.PlaySoundOnNewMessage);
@@ -1068,14 +1132,90 @@ public partial class MainWindow : Window
         {
             _syncingSelection = false;
         }
+        _ = MarkConversationReadAsync(null, item.Group);
         RefreshMessages();
         UpdateComposerState();
         UpdateEmptyHint();
     }
 
+    private async Task MarkConversationReadAsync(Contact? contact, Group? group)
+    {
+        if (contact is null && group is null) return;
+        var store = _store;
+        if (store is null) return;
+        if (contact is not null)
+        {
+            var item = _contacts.FirstOrDefault(i =>
+                string.Equals(i.Contact.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+            item?.SetUnread(false);
+        }
+        if (group is not null)
+        {
+            var item = _groups.FirstOrDefault(i =>
+                string.Equals(i.Group.Id, group.Id, StringComparison.OrdinalIgnoreCase));
+            item?.SetUnread(false);
+        }
+        await _netLock.WaitAsync();
+        try
+        {
+            // The user can lock and open another account while this save waits.
+            if (!ReferenceEquals(_store, store)) return;
+            var changed = false;
+            if (contact is not null)
+            {
+                var stored = store.Contacts.FirstOrDefault(c => ReferenceEquals(c, contact) ||
+                    string.Equals(c.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+                if (stored is not null && stored.HasUnread)
+                {
+                    stored.HasUnread = false;
+                    changed = true;
+                }
+            }
+            if (group is not null)
+            {
+                var stored = store.Groups.FirstOrDefault(g => ReferenceEquals(g, group) ||
+                    string.Equals(g.Id, group.Id, StringComparison.OrdinalIgnoreCase));
+                if (stored is not null && stored.HasUnread)
+                {
+                    stored.HasUnread = false;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                try { SaveStore(); }
+                catch { /* The dot can show again next login. */ }
+            }
+            // Receiving can set the dot again while this save waits for the lock.
+            if (contact is not null)
+            {
+                var item = _contacts.FirstOrDefault(i =>
+                    string.Equals(i.Contact.UserId, contact.UserId, StringComparison.OrdinalIgnoreCase));
+                item?.SetUnread(false);
+            }
+            if (group is not null)
+            {
+                var item = _groups.FirstOrDefault(i =>
+                    string.Equals(i.Group.Id, group.Id, StringComparison.OrdinalIgnoreCase));
+                item?.SetUnread(false);
+            }
+        }
+        finally
+        {
+            _netLock.Release();
+        }
+    }
+
+    private async Task MarkSelectedConversationReadAsync()
+    {
+        if (_store is null || !IsActive || WindowState == WindowState.Minimized) return;
+        await MarkConversationReadAsync(_selected, _selectedGroup);
+    }
+
     private void ContactsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingSelection) return;
+        ContactItem? readItem = null;
         _syncingSelection = true;
         try
         {
@@ -1084,6 +1224,7 @@ public partial class MainWindow : Window
                 _selected = item.Contact;
                 _selectedGroup = null;
                 GroupsList.SelectedItem = null;
+                readItem = item;
             }
             else if (GroupsList.SelectedItem is null)
             {
@@ -1098,11 +1239,13 @@ public partial class MainWindow : Window
         RefreshMessages();
         UpdateComposerState();
         UpdateEmptyHint();
+        if (readItem is not null) _ = MarkConversationReadAsync(readItem.Contact, null);
     }
 
     private void GroupsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingSelection) return;
+        GroupItem? readItem = null;
         _syncingSelection = true;
         try
         {
@@ -1111,6 +1254,7 @@ public partial class MainWindow : Window
                 _selectedGroup = item.Group;
                 _selected = null;
                 ContactsList.SelectedItem = null;
+                readItem = item;
             }
             else if (ContactsList.SelectedItem is null)
             {
@@ -1125,6 +1269,7 @@ public partial class MainWindow : Window
         RefreshMessages();
         UpdateComposerState();
         UpdateEmptyHint();
+        if (readItem is not null) _ = MarkConversationReadAsync(null, readItem.Group);
     }
 
     private void UpdateComposerState()
@@ -1721,6 +1866,7 @@ public partial class MainWindow : Window
             return;
         }
         var item = new ContactItem { Contact = contact };
+        item.SetUnread(contact.HasUnread);
         ApplyContactAvatar(item);
         _contacts.Add(item);
         ContactsList.SelectedItem = item;
@@ -1749,6 +1895,7 @@ public partial class MainWindow : Window
         }
         _invites.Remove(item);
         var groupItem = new GroupItem { Group = group };
+        groupItem.SetUnread(group.HasUnread);
         _groups.Add(groupItem);
         UpdateGroupsHeader();
         SelectGroup(groupItem);
@@ -1843,6 +1990,7 @@ public partial class MainWindow : Window
             {
                 _syncingSelection = false;
             }
+            _ = MarkSelectedConversationReadAsync();
             UpdateGroupsHeader();
             RefreshMessages();
             UpdateComposerState();
@@ -1909,6 +2057,7 @@ public partial class MainWindow : Window
             UpdateGroupsHeader();
             if (removedSelection)
             {
+                _ = MarkSelectedConversationReadAsync();
                 RefreshMessages();
                 UpdateComposerState();
                 UpdateEmptyHint();
@@ -2020,6 +2169,7 @@ public partial class MainWindow : Window
         }
 
         var item = new GroupItem { Group = group };
+        item.SetUnread(group.HasUnread);
         _groups.Add(item);
         UpdateGroupsHeader();
         SelectGroup(item);

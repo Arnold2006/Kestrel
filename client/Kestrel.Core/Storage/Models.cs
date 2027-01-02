@@ -80,6 +80,8 @@ public sealed class Contact
     /// same time. Sends use Ratchet. Incoming packets try every session.</summary>
     public List<RatchetState> ExtraRatchets { get; set; } = new();
     public List<ChatMessage> Messages { get; set; } = new();
+    /// <summary>True when new incoming messages in this chat have not been read yet.</summary>
+    public bool HasUnread { get; set; }
     /// <summary>True while Kestrel must send this contact a request with your invite.</summary>
     public bool ContactRequestPending { get; set; }
     /// <summary>Media ID of this contact's profile picture in your sealed media folder. Empty means no picture.</summary>
@@ -177,6 +179,8 @@ public sealed class Group
     /// <summary>User IDs of members who left. Stale invite updates must not add them back.</summary>
     public List<string> LeftUserIds { get; set; } = new();
     public List<ChatMessage> Messages { get; set; } = new();
+    /// <summary>True when new incoming messages in this group have not been read yet.</summary>
+    public bool HasUnread { get; set; }
 
     /// <summary>Display name of one member. Falls back to "Member" for a bad entry.</summary>
     public string MemberName(string? userId)
