@@ -6,6 +6,15 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.26:** Kestrel now shows a small blue dot on a contact or group
+  when a new message arrives there. Open that chat to read the message
+  and clear the dot. If the chat is already open, the dot clears when you
+  return to the Kestrel window. Kestrel saves the dots in your sealed
+  user folder, so they stay after you lock, close or restart Kestrel
+  until you read that chat. An older user folder opens with no dots.
+  Existing users, messages, contacts, pictures, files and settings stay
+  after the upgrade. The server did not change. The MSI and the app are
+  not signed, so Windows SmartScreen can warn when you download them.
 - **0.9.25:** Kestrel now plays a Windows system sound when a new message
   arrives. A group of messages in one download plays one sound. Messages
   that waited on the server also play one sound after login. The sound is
@@ -152,7 +161,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.25-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.26-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The client and MSI version is set once in
 `Directory.Build.props`. The build script checks that the published
@@ -163,7 +172,7 @@ also checks that the MSI includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.25-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.26-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
