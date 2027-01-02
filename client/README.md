@@ -6,6 +6,16 @@ cannot read them.
 
 ## Release notes
 
+- **0.9.24:** You can now start Kestrel with Windows. Log in, open
+  **Settings** and select **Start Kestrel when Windows starts**. Kestrel
+  then opens the login screen when you sign in to Windows. The option is
+  for your Windows user and needs no administrator rights. If you turn
+  Kestrel off in the Windows startup app list, select the option again in
+  Settings to turn it back on. Uninstall does not remove the startup
+  entry, so clear the option before you uninstall Kestrel. Existing users,
+  messages, contacts and settings stay after the upgrade. The server did
+  not change. The MSI and the app are not signed, so Windows SmartScreen
+  can warn when you download them.
 - **0.9.23:** You can now remove a contact from a direct chat with
   **Remove contact**. Kestrel asks first, clears the chat, deletes unused
   sealed media files and sends a sealed notice to the contact. The other
@@ -133,7 +143,7 @@ MSI:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The installer is `dist\Kestrel-0.9.23-x64.msi`. The MSI and the app are
+The installer is `dist\Kestrel-0.9.24-x64.msi`. The MSI and the app are
 not signed, so Windows SmartScreen warns when you run them from the
 internet. The client and MSI version is set once in
 `Directory.Build.props`. The build script checks that the published
@@ -144,7 +154,7 @@ also checks that the MSI includes `tor.exe`, `geoip` and `geoip6`.
 
 ## Install
 
-1. Run `Kestrel-0.9.23-x64.msi` as an administrator and accept the
+1. Run `Kestrel-0.9.24-x64.msi` as an administrator and accept the
    Windows admin prompt. One install adds the app for all Windows users
    on this computer.
 2. On the install folder page, click **Change** to pick the app folder.
