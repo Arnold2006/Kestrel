@@ -42,6 +42,27 @@ public class DataDirTests
     }
 
     [Fact]
+    public void Message_sound_is_on_by_default_and_can_be_saved_off()
+    {
+        var dir = TempDir();
+        try
+        {
+            Assert.True(AppSettings.Load(dir).PlaySoundOnNewMessage);
+            new AppSettings { RelayUrl = "https://example.com:8422", PlaySoundOnNewMessage = false }.Save(dir);
+            var saved = AppSettings.Load(dir);
+            Assert.False(saved.PlaySoundOnNewMessage);
+            Assert.Equal("https://example.com:8422", saved.RelayUrl);
+
+            // An older settings file has no sound field. The sound stays on.
+            File.WriteAllText(Path.Combine(dir, "settings.json"), "{\"RelayUrl\":\"https://example.com:8422\"}");
+            var upgraded = AppSettings.Load(dir);
+            Assert.True(upgraded.PlaySoundOnNewMessage);
+            Assert.Equal("https://example.com:8422", upgraded.RelayUrl);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void Relay_address_refuses_plain_http_to_a_clearnet_host()
     {
         var e = Assert.Throws<ArgumentException>(() => RelayClient.NormalizeBaseUrl("http://example.com:8422"));

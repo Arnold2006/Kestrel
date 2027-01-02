@@ -199,6 +199,12 @@ username inside that base folder, for example `C:\KestrelData\Alice`.
   select the option again in Settings to turn it back on. Uninstall does
   not remove the startup entry, so clear the option before you uninstall
   Kestrel.
+- Kestrel plays a Windows system sound when a new message arrives. This
+  includes messages that waited on the server while Kestrel was off: they
+  play one sound after login. A large group of messages in one download
+  also plays one sound. To turn the sound off, open **Settings** and turn
+  off **Play a sound when a new message arrives**. The setting is saved for
+  your Kestrel user. The sound uses your Windows sound settings.
 - After login, the status bar shows when Kestrel downloads waiting messages
   and files. It first shows **Connected. Checking for new messages and
   files…**, then **Downloading messages and files…**. While it receives a
@@ -598,6 +604,11 @@ The app needs an internet connection.
   rejects a missing or relative path. The current-user startup value is
   added, removed, ignores an entry for another path, and clears a Windows
   startup app disable flag.
+- Message sound: the sound option is on by default, an older settings file
+  without the option keeps it on, and turning the sound off is saved. A
+  new message plays one sound when the option is on and stays quiet when
+  it is off. A burst that spans several full receive batches plays one
+  sound, and a later message plays again.
 - Users: the user folder is `<base>\<username>`; two users log in with
   their own username and passphrase at the same time; duplicate names
   (ignoring case) and bad usernames are rejected; an old root vault moves

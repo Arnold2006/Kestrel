@@ -161,6 +161,7 @@ public partial class MainWindow : Window
     private string _dataDir = "";
     private string _vaultPath = "";
     private AppSettings _settings = new();
+    private readonly MessageSoundNotifier _messageSound = new(NotificationSound.Play);
     private Vault? _vault;
     private StoreData? _store;
     private RelayClient? _relay;
@@ -542,6 +543,7 @@ public partial class MainWindow : Window
         SetServerReady(true);
         StartTimers();
         ResetDownloadTracking();
+        _messageSound.Reset();
         _loginDownloadActive = true;
         _showingDownloadStatus = true;
         StatusText.Text = "Connected. Checking for new messages and files…";
@@ -610,6 +612,7 @@ public partial class MainWindow : Window
         _serverReady = false;
         _mailboxReady = false;
         ResetDownloadTracking();
+        _messageSound.Reset();
         _receiveTimer?.Stop();
         _heartbeatTimer?.Stop();
         _presenceTimer?.Stop();
@@ -723,6 +726,7 @@ public partial class MainWindow : Window
                 if (error is not null)
                 {
                     ResetDownloadTracking();
+                    _messageSound.Reset();
                     if (_receiveTimer is not null) _receiveTimer.Interval = NormalReceiveInterval;
                     SetServerReady(false);
                     if (MainPanel.Visibility == Visibility.Visible)
@@ -793,6 +797,7 @@ public partial class MainWindow : Window
                 UpdateEmptyHint();
                 var newMessages = got.Messages.Count + got.GroupMessages.Count;
                 if (newMessages > 0) RefreshMessages();
+                _messageSound.OnReceiveBatch(newMessages, got.BatchFull, _settings.PlaySoundOnNewMessage);
                 if (_receiveTimer is not null)
                     _receiveTimer.Interval = got.BatchFull ? DownloadReceiveInterval : NormalReceiveInterval;
                 string? eventNotice = null;

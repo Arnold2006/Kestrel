@@ -17,6 +17,7 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         Theme.UseDarkTitleBar(this);
         RelayBox.Text = current.RelayUrl;
+        MessageSoundBox.IsChecked = current.PlaySoundOnNewMessage;
         _startupWasEnabled = StartupRegistration.IsEnabled();
         StartWithWindows = _startupWasEnabled;
         StartWithWindowsBox.IsChecked = _startupWasEnabled;
@@ -45,6 +46,7 @@ public partial class SettingsWindow : Window
         Result = new AppSettings
         {
             RelayUrl = url,
+            PlaySoundOnNewMessage = MessageSoundBox.IsChecked == true,
         };
         DialogResult = true;
     }

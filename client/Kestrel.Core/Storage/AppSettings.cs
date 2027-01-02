@@ -3,10 +3,13 @@ using Microsoft.Win32;
 
 namespace Kestrel.Core.Storage;
 
-/// <summary>Plain settings that are not secret: the server address.</summary>
+/// <summary>Plain settings that are not secret: the server address and message sound option.</summary>
 public sealed class AppSettings
 {
     public string RelayUrl { get; set; } = "";
+
+    /// <summary>True when Kestrel plays a sound for a new incoming message.</summary>
+    public bool PlaySoundOnNewMessage { get; set; } = true;
 
     /// <summary>True when a server address is set. False when it is empty or only spaces.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
